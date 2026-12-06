@@ -4,7 +4,8 @@ import re
 from typing import NamedTuple
 
 from voice_music import (FIND_STEPS, MusicQuery, ORDERS, PLAYER_STEPS, PLAYLIST_ID,
-                         SEEK_STEPS, SOURCE_STEPS, VOLUME_STEPS, pack_plan, source_start_command)
+                         SEEK_STEPS, SOURCE_STEPS, VK_FIND_STEPS, VK_PLAYLIST_ID, VOLUME_STEPS,
+                         pack_plan, source_start_command)
 
 
 PLANNER_INSTRUCTIONS = (
@@ -13,7 +14,11 @@ PLANNER_INSTRUCTIONS = (
     "даже без других действий. В query передай название или исполнителя без слов команды. "
     "Чтобы самому выбрать сохранённый плейлист Яндекса, сначала верни один шаг MUSIC_READ_LIBRARY. "
     "После получения music_library_sample выбери плейлист и передай его id в query шага MUSIC_PLAY_PLAYLIST_ID "
-    "с index 0. Копируй ID из полученного списка. Первым идёт случайный кандидат. Если попросили другой "
+    "с index 0. Для VK при find_vk доступны MUSIC_FIND_VK_TRACK, MUSIC_FIND_VK_PLAYLIST и "
+    "MUSIC_PLAY_VK_PLAYLIST_ID. Для запуска по ID сначала прочитай медиатеку и используй ID только из списка "
+    "нужного сервиса. Выбирай сервис по запросу пользователя или активному источнику. "
+    "Чтобы выбрать плейлист из медиатеки без точного названия, верни MUSIC_READ_LIBRARY, даже если сервис указан явно. "
+    "Копируй ID из полученного списка. Если попросили другой "
     "плейлист, сравни с предыдущим выбором из истории. Если выбор отсутствует, кратко ответь почему. "
     "Остальные шаги, например установка громкости и повтора, верни вместе с запуском в нужном порядке. "
     "Если условие опирается на текущее playing или source, проверь его по снимку и выбери одну ветвь. "
@@ -32,7 +37,8 @@ class MusicPlan(NamedTuple):
             return pack_plan(self.commands)
         if not isinstance(ticket, str) or not re.fullmatch(r"[a-f0-9]{32}", ticket):
             return None
-        return pack_plan(tuple(f"MUSIC FIND {ticket}" if item is None else item for item in self.commands))
+        provider = "VK " if self.lookup.provider == "VK" else ""
+        return pack_plan(tuple(f"MUSIC FIND {provider}{ticket}" if item is None else item for item in self.commands))
 
 
 def compile_music_plan(decision, catalog, playlists):
@@ -55,15 +61,19 @@ def compile_music_plan(decision, catalog, playlists):
             command = f"MUSIC SEEK {SEEK_STEPS[action] * index}"
         elif action == "SELECT" and catalog.get("source", "LOCAL") == "LOCAL" and index < len(catalog["tracks"]):
             command = f"MUSIC SELECT {catalog['generation']} {index}"
-        elif (action in (*FIND_STEPS, PLAYLIST_ID) and lookup is None and catalog.get("find") and
-              "YANDEX" in sources):
-            if action == PLAYLIST_ID:
-                if query not in playlists:
+        elif action in (*FIND_STEPS, PLAYLIST_ID, *VK_FIND_STEPS, VK_PLAYLIST_ID) and lookup is None:
+            vk = action in (*VK_FIND_STEPS, VK_PLAYLIST_ID)
+            provider = "VK" if vk else "YANDEX"
+            if provider not in sources or not catalog.get("find_vk" if vk else "find"):
+                return None
+            if action in (PLAYLIST_ID, VK_PLAYLIST_ID):
+                key = (provider, query) if vk else query
+                if key not in playlists:
                     return None
-                lookup = MusicQuery(query, "playlist_id")
-                playlist_title = playlists[query]
+                lookup = MusicQuery(query, "playlist_id", provider)
+                playlist_title = playlists[key]
             else:
-                lookup = MusicQuery(query, FIND_STEPS[action])
+                lookup = MusicQuery(query, (VK_FIND_STEPS if vk else FIND_STEPS)[action], provider)
             commands.append(None)
             continue
         else:

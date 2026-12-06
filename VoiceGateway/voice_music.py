@@ -22,6 +22,9 @@ SOURCE_START = re.compile(
 )
 MUSIC_LIBRARY = "MUSIC_READ_LIBRARY"
 PLAYLIST_ID = "MUSIC_PLAY_PLAYLIST_ID"
+VK_PLAYLIST_ID = "MUSIC_PLAY_VK_PLAYLIST_ID"
+VK_PLAYLIST_PATTERN = r"(?:-?[1-9][0-9]{0,18}_)?[1-9][0-9]{0,18}"
+VK_FIND_STEPS = {"MUSIC_FIND_VK_TRACK": "track", "MUSIC_FIND_VK_PLAYLIST": "playlist"}
 FIND_STEPS = {"MUSIC_FIND_TRACK": "track", "MUSIC_FIND_PLAYLIST": "playlist"}
 MUSIC_ACTION_BREAK = re.compile(
     r"[,;]|\s+(?:и|затем|потом)\s+(?=(?:пожалуйста )?(?:"
@@ -183,6 +186,7 @@ class VoiceStep(NamedTuple):
 class MusicQuery(NamedTuple):
     text: str
     kind: str = "track"
+    provider: str = "YANDEX"
 
 
 class VoiceDecision(NamedTuple):
@@ -373,7 +377,7 @@ def model_format(background, read_library=False, music_planner=False):
     if read_library:
         actions.append(MUSIC_LIBRARY)
     if music_planner:
-        actions.append(PLAYLIST_ID)
+        actions.extend((PLAYLIST_ID, VK_PLAYLIST_ID, *VK_FIND_STEPS))
     return {"type": "json_schema", "json_schema": {"name": "voice_plan", "strict": True, "schema": {
         "type": "object", "additionalProperties": False, "required": ["steps", "answer"],
         "properties": {"steps": {"type": "array", "maxItems": PLAN_MAX_STEPS, "items": {
@@ -397,17 +401,18 @@ def model_result(result):
         if not isinstance(step, dict) or step.keys() not in ({"action", "index"}, {"action", "index", "query"}):
             raise ValueError("invalid_voice_step")
         action, index = step["action"], step["index"]
-        if not isinstance(action, str) or action not in (*PLAN_ACTIONS, MUSIC_LIBRARY, PLAYLIST_ID) or type(index) is not int:
+        if not isinstance(action, str) or action not in (*PLAN_ACTIONS, MUSIC_LIBRARY, PLAYLIST_ID, VK_PLAYLIST_ID, *VK_FIND_STEPS) or type(index) is not int:
             raise ValueError("invalid_voice_step")
         lower, upper = STEP_ARGUMENTS.get(action, (0, 0))
         if not lower <= index <= upper:
             raise ValueError("invalid_voice_step")
         query = step.get("query")
-        if action in FIND_STEPS:
+        if action in (*FIND_STEPS, *VK_FIND_STEPS):
             if not isinstance(query, str) or not 1 <= len(query.strip()) <= 120 or not query.isprintable():
                 raise ValueError("invalid_voice_step")
-        elif action == PLAYLIST_ID:
-            if not isinstance(query, str) or not re.fullmatch(r"[0-9]{1,20}", query):
+        elif action in (PLAYLIST_ID, VK_PLAYLIST_ID):
+            pattern = VK_PLAYLIST_PATTERN if action == VK_PLAYLIST_ID else r"[0-9]{1,20}"
+            if not isinstance(query, str) or not re.fullmatch(pattern, query):
                 raise ValueError("invalid_playlist_id")
         elif query is not None:
             raise ValueError("invalid_voice_step")

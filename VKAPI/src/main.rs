@@ -44,7 +44,7 @@ mod web_session;
 
 use axum::{
     Json, Router,
-    extract::{Query, Request, State},
+    extract::{DefaultBodyLimit, Query, Request, State, rejection::JsonRejection},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -110,6 +110,21 @@ async fn login_cancel(State(app): State<App>) -> JsonResult {
     blocking(move || app.gateway.cancel()).await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoginCode {
+    code: String,
+}
+
+async fn login_code(
+    State(app): State<App>,
+    request: Result<Json<LoginCode>, JsonRejection>,
+) -> JsonResult {
+    let Json(input) = request.map_err(|_| ApiError(400, "invalid_code"))?;
+    let code = Zeroizing::new(input.code);
+    blocking(move || app.gateway.submit_code(code)).await
+}
+
 async fn logout(State(app): State<App>) -> JsonResult {
     blocking(move || app.gateway.logout()).await
 }
@@ -167,6 +182,10 @@ fn router(app: App) -> Router {
         .route("/login/start", post(login_start))
         .route("/login/status", get(login_status))
         .route("/login/cancel", post(login_cancel))
+        .route(
+            "/login/code",
+            post(login_code).layer(DefaultBodyLimit::max(128)),
+        )
         .route("/logout", post(logout))
         .route("/library", get(library))
         .route("/stream", get(stream))

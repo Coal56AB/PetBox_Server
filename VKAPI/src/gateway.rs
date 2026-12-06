@@ -1,6 +1,6 @@
 use crate::{
     model::{AlbumRef, Track},
-    qr_auth::{self, Control, Event, SignedIn},
+    qr_auth::{self, Control, Event, SignedIn, Stage},
     session::{SavedSession, SessionFile},
     web_audio::{WebAudioClient, WebAudioError},
 };
@@ -11,6 +11,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use zeroize::Zeroizing;
 
 pub type ApiResult = Result<Value, ApiError>;
 
@@ -26,10 +27,21 @@ const CONFIRM_GRACE: Duration = Duration::from_secs(14);
 enum Phase {
     Disconnected,
     Loading,
-    Pending { url: String, expires: Instant },
+    Pending {
+        url: String,
+        expires: Instant,
+        prompt: LoginPrompt,
+    },
     Connected,
     Expired,
     Failed,
+}
+
+#[derive(Clone, Copy)]
+enum LoginPrompt {
+    Scan,
+    Code { incorrect: bool },
+    Submitted,
 }
 
 struct Job {
@@ -50,19 +62,87 @@ impl State {
         match &self.phase {
             Phase::Disconnected => json!({"state": "disconnected"}),
             Phase::Loading => json!({"state": "loading"}),
-            Phase::Pending { url, expires } => {
+            Phase::Pending {
+                url,
+                expires,
+                prompt,
+            } => {
                 let remaining = expires.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    json!({"state": "expired"})
-                } else {
-                    json!({"state": "pending", "verification_url": url,
-                           "expires_in": remaining.as_secs().max(1)})
+                    return json!({"state": "expired"});
+                }
+                let expires_in = remaining.as_secs().max(1);
+                match prompt {
+                    LoginPrompt::Scan => {
+                        json!({"state": "pending", "verification_url": url, "expires_in": expires_in})
+                    }
+                    LoginPrompt::Code { incorrect } => {
+                        json!({"state": "code_required", "expires_in": expires_in, "incorrect_code": incorrect})
+                    }
+                    LoginPrompt::Submitted => {
+                        json!({"state": "code_submitted", "expires_in": expires_in})
+                    }
                 }
             }
             Phase::Connected => json!({"state": "connected", "account": self.name}),
             Phase::Expired => json!({"state": "expired"}),
             Phase::Failed => json!({"state": "failed"}),
         }
+    }
+
+    fn apply_qr_event(&mut self, event: Event) {
+        let Event::Ready { url, expires_in } = event else {
+            if let Phase::Pending { prompt, .. } = &mut self.phase {
+                *prompt = match (event, *prompt) {
+                    (Event::Status(Stage::Waiting), _) => LoginPrompt::Scan,
+                    (Event::Status(Stage::Scanned | Stage::Confirming), LoginPrompt::Scan) => {
+                        LoginPrompt::Code { incorrect: false }
+                    }
+                    (Event::Status(Stage::Finishing), LoginPrompt::Code { .. }) => {
+                        LoginPrompt::Submitted
+                    }
+                    (Event::CodeResult(Err(error)), LoginPrompt::Submitted) => LoginPrompt::Code {
+                        incorrect: error == qr_auth::Error::IncorrectCode,
+                    },
+                    (_, current) => current,
+                };
+            }
+            return;
+        };
+        if url.len() >= 512 {
+            if let Some(job) = &self.job {
+                job.control.cancel();
+            }
+            return;
+        }
+        self.phase = Phase::Pending {
+            url,
+            expires: Instant::now() + Duration::from_secs(expires_in) + CONFIRM_GRACE,
+            prompt: LoginPrompt::Scan,
+        };
+    }
+
+    fn submit_code(&mut self, mut code: Zeroizing<String>) -> ApiResult {
+        if code.len() != 6 || !code.bytes().all(|digit| digit.is_ascii_digit()) {
+            return Err(ApiError(400, "invalid_code"));
+        }
+        if let Phase::Pending {
+            expires, prompt, ..
+        } = &mut self.phase
+            && let Some(job) = &self.job
+            && Instant::now() < *expires
+        {
+            match prompt {
+                LoginPrompt::Code { .. } => {
+                    job.control.submit_code(std::mem::take(&mut *code));
+                    *prompt = LoginPrompt::Submitted;
+                    return Ok(self.status());
+                }
+                LoginPrompt::Submitted => return Ok(self.status()),
+                LoginPrompt::Scan => {}
+            }
+        }
+        Err(ApiError(409, "vk_code_not_requested"))
     }
 
     fn cancel(&mut self) {
@@ -332,24 +412,12 @@ impl Gateway {
         let (sender, receiver) = mpsc::sync_channel(16);
         let result = thread::scope(|scope| {
             let event_gateway = self.clone();
-            let event_control = control.clone();
             scope.spawn(move || {
                 while let Ok(event) = receiver.recv() {
                     if let Ok(mut state) = event_gateway.state.lock()
                         && state.active(revision)
                     {
-                        match event {
-                            Event::Ready { url, expires_in } if url.len() < 512 => {
-                                state.phase = Phase::Pending {
-                                    url,
-                                    expires: Instant::now()
-                                        + Duration::from_secs(expires_in)
-                                        + CONFIRM_GRACE,
-                                };
-                            }
-                            Event::Ready { .. } => event_control.cancel(),
-                            _ => {}
-                        }
+                        state.apply_qr_event(event);
                     }
                 }
             });
@@ -390,6 +458,10 @@ impl Gateway {
         let mut state = self.state.lock().map_err(|_| INTERNAL)?;
         state.cancel();
         Ok(state.status())
+    }
+
+    pub fn submit_code(&self, code: Zeroizing<String>) -> ApiResult {
+        self.state.lock().map_err(|_| INTERNAL)?.submit_code(code)
     }
 
     pub fn logout(&self) -> ApiResult {
@@ -471,6 +543,90 @@ impl Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_login() -> State {
+        let mut state = State {
+            account: None,
+            name: String::new(),
+            job: Some(Job {
+                control: Control::default(),
+                revision: 1,
+            }),
+            revision: 1,
+            phase: Phase::Loading,
+        };
+        state.apply_qr_event(Event::Ready {
+            url: "https://qr.vk.ru/ca?q=synthetic-code".into(),
+            expires_in: 30,
+        });
+        state
+    }
+
+    #[test]
+    fn mobile_scan_exposes_code_prompt_and_wrong_code_can_be_retried() {
+        let mut state = test_login();
+        let sample = || Zeroizing::new("012345".into());
+        assert_eq!(state.status()["state"], "pending");
+        assert_eq!(state.submit_code(sample()).unwrap_err().0, 409);
+
+        state.apply_qr_event(Event::Status(Stage::Scanned));
+        let required = state.status();
+        assert_eq!(required["state"], "code_required");
+        assert_eq!(required["incorrect_code"], false);
+        assert!(required["expires_in"].as_u64().unwrap() > 0);
+        assert!(required.get("verification_url").is_none());
+        assert_eq!(
+            state
+                .submit_code(Zeroizing::new("12345".into()))
+                .unwrap_err()
+                .0,
+            400
+        );
+        assert_eq!(
+            state
+                .submit_code(Zeroizing::new("12345x".into()))
+                .unwrap_err()
+                .0,
+            400
+        );
+
+        let submitted = state.submit_code(sample()).unwrap();
+        assert_eq!(submitted["state"], "code_submitted");
+        assert!(submitted.get("code").is_none());
+        assert_eq!(
+            state.submit_code(sample()).unwrap()["state"],
+            "code_submitted"
+        );
+        state.apply_qr_event(Event::Status(Stage::Confirming));
+        assert_eq!(state.status()["state"], "code_submitted");
+
+        state.apply_qr_event(Event::CodeResult(Err(qr_auth::Error::IncorrectCode)));
+        assert_eq!(state.status()["state"], "code_required");
+        assert_eq!(state.status()["incorrect_code"], true);
+        assert_eq!(
+            state.submit_code(sample()).unwrap()["state"],
+            "code_submitted"
+        );
+        state.apply_qr_event(Event::CodeResult(Ok(())));
+        state.apply_qr_event(Event::Status(Stage::Finishing));
+        assert_eq!(state.status()["state"], "code_submitted");
+    }
+
+    #[test]
+    fn expired_and_canceled_attempts_reject_submissions() {
+        let mut state = test_login();
+        state.apply_qr_event(Event::Status(Stage::Confirming));
+        let Phase::Pending { expires, .. } = &mut state.phase else {
+            panic!("expected pending login");
+        };
+        *expires = Instant::now();
+        assert_eq!(state.status()["state"], "expired");
+        let sample = || Zeroizing::new("012345".into());
+        assert_eq!(state.submit_code(sample()).unwrap_err().0, 409);
+        state.cancel();
+        assert_eq!(state.status()["state"], "disconnected");
+        assert_eq!(state.submit_code(sample()).unwrap_err().0, 409);
+    }
 
     #[test]
     fn only_approved_audio_urls_are_returned() {

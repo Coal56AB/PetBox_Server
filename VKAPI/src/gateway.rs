@@ -325,9 +325,9 @@ fn track_row(track: &Track) -> Value {
 
 fn stream_kind(url: &str) -> Option<bool> {
     let parsed = reqwest::Url::parse(url).ok()?;
+    let host = parsed.host_str()?;
     if url.len() > 2048
         || parsed.scheme() != "https"
-        || !parsed.host_str()?.ends_with(".vkuseraudio.ru")
         || parsed.port_or_known_default() != Some(443)
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -336,6 +336,18 @@ fn stream_kind(url: &str) -> Option<bool> {
             key.eq_ignore_ascii_case("access_token") || key.eq_ignore_ascii_case("oauth_token")
         })
     {
+        return None;
+    }
+    // VK также отдаёт MP3 через подписанный адрес OK CDN без расширения.
+    if let Some(node) = host.strip_prefix("vd").and_then(|host| host.strip_suffix(".okcdn.ru")) {
+        return (!node.is_empty() && node.bytes().all(|byte| byte.is_ascii_digit())
+            && url.len() <= 511 && parsed.path() == "/"
+            && ["id", "expires", "sig"].iter().all(|name| {
+                parsed.query_pairs().any(|(key, value)| key == *name && !value.is_empty())
+            }))
+        .then_some(false);
+    }
+    if !host.ends_with(".vkuseraudio.ru") {
         return None;
     }
     let path = parsed.path().to_ascii_lowercase();
@@ -638,11 +650,21 @@ mod tests {
             stream_kind("https://a.vkuseraudio.ru/a.mp3?ttl=100"),
             Some(false)
         );
+        assert_eq!(
+            stream_kind("https://vd742.okcdn.ru/?id=123&expires=456&sig=sample"),
+            Some(false)
+        );
         for invalid in [
             "https://vkuseraudio.ru.attacker.example/index.m3u8",
             "https://user@a.vkuseraudio.ru/a.mp3",
             "https://a.vkuseraudio.ru/a.mp3?%61ccess_token=removed",
             "https://a.vkuseraudio.ru/a.jpg",
+            "https://vd742.okcdn.ru.evil.test/?id=123&expires=456&sig=sample",
+            "https://vdx.okcdn.ru/?id=123&expires=456&sig=sample",
+            "https://vd742.okcdn.ru/sub?id=123&expires=456&sig=sample",
+            "https://vd742.okcdn.ru/?id=123&expires=456",
+            "https://vd742.okcdn.ru/?id=123&expires=456&sig=sample&oauth_token=removed",
+            "http://vd742.okcdn.ru/?id=123&expires=456&sig=sample",
         ] {
             assert_eq!(stream_kind(invalid), None);
         }

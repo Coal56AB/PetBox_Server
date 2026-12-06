@@ -1,1 +1,25 @@
 /VKAPI/target/
+
+# Локальные настройки, ключи, сессии, журналы и записи
+.env
+.env.*
+*.env
+*.pem
+*.key
+*.pfx
+*.p12
+*.jks
+id_rsa
+id_ed25519
+*.sqlite*
+*.db
+*.db-*
+*.log
+*.log.*
+*.json
+*.jsonl
+*.wav
+*.ogg
+*.mp3
+*.flac
+*.pyc

@@ -1,4 +1,4 @@
-"""Запуск музыкальных и голосовых служб PetBox."""
+"""Запуск музыкальных, голосовых служб и обмена сообщениями PetBox."""
 
 import argparse
 from dataclasses import dataclass
@@ -106,7 +106,7 @@ class Service:
 
 def prepare(path):
     config = read_config(path)
-    fields = {"vkapi", "music_portal", "voice_gateway", "startup_timeout"}
+    fields = {"vkapi", "music_portal", "voice_gateway", "messages", "startup_timeout"}
     if config.keys() - fields:
         raise ValueError(f"Неизвестные поля: {', '.join(sorted(config.keys() - fields))}")
     directory = path.parent
@@ -221,6 +221,20 @@ def prepare(path):
                 {"PETBOX_MUSIC_LOOKUP_URL": lookup_url, "PETBOX_MUSIC_LOOKUP_CA": str(lookup_ca),
                  "PETBOX_MUSIC_OWNER_TOKEN": owner_token}),
     ])
+    if "messages" in config:
+        messages = section(config, "messages", {"config"})
+        messages_path = checked_path(messages, "config", directory)
+        messages_config = read_config(messages_path)
+        messages_listen = section(messages_config, "listen")
+        messages_host = str(ipaddress.IPv4Address(messages_listen.get("host", LOOPBACK)))
+        messages_port = port(messages_listen, 9443)
+        for key in ("cert", "key"):
+            checked_path(messages_listen, key, messages_path.parent)
+        checked_path(section(messages_config, "mqtt"), "ca", messages_path.parent)
+        messages_script = SERVER / "Messages" / "message_server.py"
+        services.append(Service("Личные сообщения", [sys.executable, "-u", str(messages_script),
+                                                       str(messages_path)],
+                                (messages_host, messages_port), messages_path.parent, {}))
     addresses = [(service.name, *service.address) for service in services if service.name != "llama-server"]
     if model_address:
         addresses.append(("llama-server", *model_address))

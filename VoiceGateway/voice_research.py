@@ -8,7 +8,7 @@ from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 
 import petbox_shared  # Настраивает импорт общих модулей PetBox.
-from message_server import RequestError
+from Messages.message_server import RequestError
 
 
 WIKI_API = "https://ru.wikipedia.org/w/api.php"

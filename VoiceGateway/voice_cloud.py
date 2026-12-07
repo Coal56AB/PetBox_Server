@@ -13,7 +13,7 @@ import wave
 from urllib.parse import urlsplit
 
 import petbox_shared  # Настраивает импорт общих модулей PetBox.
-from message_server import RequestError, WAV_FRAMES, WAV_RATE
+from Messages.message_server import RequestError, WAV_FRAMES, WAV_RATE
 
 
 HOST = "api.openai.com"

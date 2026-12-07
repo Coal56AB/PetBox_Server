@@ -24,7 +24,7 @@ from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Requ
 import wave
 
 import petbox_shared  # Настраивает импорт общих модулей PetBox.
-from message_server import (
+from Messages.message_server import (
     Handler, RequestError, TlsServer, WAV_FRAMES, WAV_RATE, audio_command, automatic_type,
     encode, fail, synthesize, unique_object, wav_duration,
 )

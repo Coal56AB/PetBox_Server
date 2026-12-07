@@ -13,7 +13,7 @@ from typing import Optional
 from urllib.parse import urlsplit
 
 import petbox_shared  # Настраивает импорт общих модулей PetBox.
-from message_server import RequestError
+from Messages.message_server import RequestError
 from voice_cloud import CloudConnection
 from voice_music import model_result
 

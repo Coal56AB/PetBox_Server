@@ -249,6 +249,7 @@ class Archive:
                 CREATE TABLE IF NOT EXISTS outbox (
                     seq INTEGER PRIMARY KEY AUTOINCREMENT, topic TEXT NOT NULL, body BLOB NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS outbox_topic ON outbox(topic, seq);
                 CREATE TABLE IF NOT EXISTS pairs (
                     first TEXT NOT NULL, second TEXT NOT NULL, revision INTEGER NOT NULL,
                     first_consent INTEGER NOT NULL, second_consent INTEGER NOT NULL,
@@ -516,19 +517,32 @@ class Archive:
                 "next_cursor": rows[-1]["seq"] if rows else after}
 
     def publish_pending(self, publish, stopped):
+        after = through = 0
         while not stopped.is_set():
             try:
                 with self.database() as db:
-                    row = db.execute("SELECT seq,topic,body FROM outbox ORDER BY seq LIMIT 1").fetchone()
+                    if through:
+                        # Обход ограничен снимком очереди. В каждой теме первым остаётся старейшее событие.
+                        row = db.execute("""SELECT seq,topic,body FROM outbox AS pending
+                            WHERE seq > ? AND seq <= ? AND NOT EXISTS (
+                                SELECT 1 FROM outbox AS earlier
+                                WHERE earlier.topic = pending.topic AND earlier.seq < pending.seq
+                            ) ORDER BY seq LIMIT 1""", (after, through)).fetchone()
+                    else:
+                        row = db.execute("SELECT seq,topic,body FROM outbox ORDER BY seq LIMIT 1").fetchone()
                 if not row:
-                    stopped.wait(0.25)
+                    stopped.wait(2 if through else 0.25)
+                    after = through = 0
                     continue
                 signal = PAIR_SIGNAL if row["body"] == PAIR_SIGNAL else CHANGE_SIGNAL
-                if not publish(row["topic"], signal):
-                    stopped.wait(2)
-                    continue
-                with self.database(write=True) as db:
-                    db.execute("DELETE FROM outbox WHERE seq = ?", (row["seq"],))
+                if publish(row["topic"], signal):
+                    with self.database(write=True) as db:
+                        db.execute("DELETE FROM outbox WHERE seq = ?", (row["seq"],))
+                elif not through:
+                    with self.database() as db:
+                        through = db.execute("SELECT MAX(seq) FROM outbox").fetchone()[0]
+                if through:
+                    after = row["seq"]
             except (OSError, sqlite3.Error):
                 logging.warning("Не удалось обработать очередь доставки")
                 stopped.wait(2)

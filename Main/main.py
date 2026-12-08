@@ -372,6 +372,8 @@ def main():
     parser.add_argument("config", type=Path, help="общий JSON-файл настроек")
     parser.add_argument("--check", action="store_true", help="проверка настроек без запуска")
     args = parser.parse_args()
+    if sys.version_info < (3, 10):
+        parser.exit(1, "PetBox требует Python 3.10 или новее. Текущая версия {}.\n".format(sys.version.split()[0]))
     supervisor = Supervisor()
 
     def stop(_signal, _frame):

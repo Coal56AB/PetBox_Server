@@ -267,6 +267,7 @@ ANSWER_MAX_BYTES = 96
 MODEL_RESPONSE_MAX_BYTES = 8192
 CONVERSATION_HEADER = "X-PetBox-Conversation"
 VOICE_MODE_HEADER = "X-PetBox-Voice-Mode"
+VOICE_WAKE_HEADER = "X-PetBox-Voice-Wake"
 VOICE_TYPE_HEADER = "X-PetBox-Voice-Type"
 VOICE_STATE_HEADER = "X-PetBox-Voice-State"
 VOICE_RECOVER_HEADER = "X-PetBox-Voice-Recover"
@@ -334,18 +335,26 @@ COMMANDS.update({
 })
 MUSIC_ACTIONS = {"включи музыку", "пауза музыки", "останови музыку", "следующий трек", "предыдущий трек",
                  "громче", "тише"}
+SHORT_TRACK_COMMANDS = {
+    "следующая": "следующий трек",
+    "следующае": "следующий трек",
+    "следующея": "следующий трек",
+    "следущая": "следующий трек",
+    "следующий": "следующий трек",
+    "следующее": "следующий трек",
+    "следующие": "следующий трек",
+    "предыдущая": "предыдущий трек",
+    "предыдущий": "предыдущий трек",
+    "предыдущее": "предыдущий трек",
+}
 MUSIC_COMMANDS = {phrase: command for phrase, command in COMMANDS.items() if command in MUSIC_ACTIONS}
+MUSIC_COMMANDS.update(SHORT_TRACK_COMMANDS)
 MUSIC_COMMANDS.update({
     "пауза": "пауза музыки",
     "стоп": "останови музыку",
-    "следующая": "следующий трек",
-    "следующее": "следующий трек",
-    "следующие": "следующий трек",
     "включи следующую": "следующий трек",
     "включи следующий трек": "следующий трек",
     "ключи следующую": "следующий трек",
-    "предыдущая": "предыдущий трек",
-    "предыдущее": "предыдущий трек",
     "включи предыдущую": "предыдущий трек",
     "погромче": "громче",
     "потише": "тише",
@@ -1568,8 +1577,16 @@ class SpeechHandler(BaseHTTPRequestHandler):
                 except RequestError as error:
                     self.trace_update(error=str(error))
             if command is None:
+                payload = MUSIC_NO_COMMAND
+                if self.headers.get_all(VOICE_WAKE_HEADER) == ["transcript"] and transcript.isprintable():
+                    # Короткую реплику сравнивает с сохранённым именем сама колонка.
+                    wake_text = normalize_device_text(transcript)
+                    if re.fullmatch(r"[a-zа-я0-9]+(?: [a-zа-я0-9]+){0,3}", wake_text):
+                        wake_bytes = wake_text.encode("utf-8")
+                        if len(wake_bytes) <= 64:
+                            payload = b"HEARD:" + wake_bytes
                 self.trace_update(route="music", output="text")
-                self.reply(MUSIC_NO_COMMAND, "text/plain; charset=utf-8", "message")
+                self.reply(payload, "text/plain; charset=utf-8", "message")
             else:
                 self.trace_update(route="command", answer=command, output="command")
                 self.reply(command.encode("utf-8"), "text/plain; charset=utf-8", "message")
@@ -1580,10 +1597,11 @@ class SpeechHandler(BaseHTTPRequestHandler):
             kind = automatic_type(transcript, recognized=True)
 
         # Команда приходит только из точного результата распознавания, до обращения к модели.
-        command = COMMANDS.get(transcript)
+        short_track = SHORT_TRACK_COMMANDS.get(transcript) if catalog and catalog.get("playing") else None
+        command = short_track or COMMANDS.get(transcript)
         if not pcm_reply and transcript in LEGACY_STOP_PHRASES:
             command = "пауза музыки"
-        if command is not None and not (music_planner and command in MUSIC_ACTIONS):
+        if command is not None and (short_track or not (music_planner and command in MUSIC_ACTIONS)):
             self.trace_update(route="command", answer=command, output="command")
             self.reply(command.encode("utf-8"), "text/plain; charset=utf-8", kind)
             return

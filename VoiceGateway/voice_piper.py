@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import sys
+from threading import Lock
 import wave
 
 
@@ -25,49 +26,75 @@ def resample(pcm, source_rate, np):
     return np.rint(np.diff(areas) * (RATE / source_rate)).astype("<i2").tobytes()
 
 
-def synthesize(model, text, threads):
-    import numpy as np
-    from onnxruntime import InferenceSession, SessionOptions
-    from piper import PiperVoice
-    from piper.config import PiperConfig
+class PiperSynthesizer:
+    def __init__(self, models, threads=1, rate=1.0):
+        import numpy as np
+        from onnxruntime import InferenceSession, SessionOptions
+        try:
+            from piper_tts import PiperVoice, SynthesisConfig
+            from piper_tts.config import PiperConfig
+        except ModuleNotFoundError as error:
+            if error.name != "piper_tts":
+                raise
+            from piper import PiperVoice, SynthesisConfig
+            from piper.config import PiperConfig
 
-    fields = json.loads(model.with_suffix(model.suffix + ".json").read_text(encoding="utf-8"))
-    if fields.get("phoneme_type", "espeak") != "espeak":
-        raise ValueError("Для локального Piper требуется модель с фонемизатором eSpeak")
-    config = PiperConfig.from_dict(fields)
-    options = SessionOptions()
-    options.intra_op_num_threads = threads
-    options.inter_op_num_threads = 1
-    voice = PiperVoice(InferenceSession(str(model), sess_options=options, providers=["CPUExecutionProvider"]),
-                       config)
-    pcm = bytearray()
-    for chunk in voice.synthesize(text):
-        if (chunk.sample_rate, chunk.sample_width, chunk.sample_channels) != (config.sample_rate, 2, 1):
-            raise ValueError("Piper вернул неподдерживаемый формат")
-        pcm.extend(chunk.audio_int16_bytes)
-        if len(pcm) > config.sample_rate * 2 * MAX_SECONDS:
-            raise ValueError("Ответ Piper длиннее 60 секунд")
+        if type(threads) is not int or threads not in (1, 2):
+            raise ValueError("Для Piper допустимы один или два потока CPU")
+        if type(rate) not in (int, float) or not 0.75 <= rate <= 1.5:
+            raise ValueError("Темп Piper должен быть в диапазоне от 0.75 до 1.5")
+        self.np = np
+        self.lock = Lock()
+        self.voices = {}
+        options = SessionOptions()
+        options.intra_op_num_threads = threads
+        options.inter_op_num_threads = 1
+        for gender, model in models.items():
+            fields = json.loads(model.with_suffix(model.suffix + ".json").read_text(encoding="utf-8"))
+            if fields.get("phoneme_type", "espeak") != "espeak":
+                raise ValueError("Для локального Piper требуется модель с фонемизатором eSpeak")
+            config = PiperConfig.from_dict(fields)
+            voice = PiperVoice(InferenceSession(str(model), sess_options=options,
+                                                providers=["CPUExecutionProvider"]), config)
+            self.voices[gender] = voice, SynthesisConfig(length_scale=config.length_scale / rate)
 
-    data = resample(pcm, config.sample_rate, np)
-    if not any(data):
-        raise ValueError("Piper вернул пустой звук")
-    output = io.BytesIO()
-    with wave.open(output, "wb") as target:
-        target.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
-        target.writeframes(data)
-    return output.getvalue()
+    def synthesize(self, text, gender="female"):
+        voice, synthesis = self.voices[gender]
+        rate = voice.config.sample_rate
+        pcm = bytearray()
+        # Фонемизатор eSpeak общий для голосов. Короткая пауза разделяет предложения.
+        with self.lock:
+            for chunk in voice.synthesize(text, syn_config=synthesis):
+                if (chunk.sample_rate, chunk.sample_width, chunk.sample_channels) != (rate, 2, 1):
+                    raise ValueError("Piper вернул неподдерживаемый формат")
+                if pcm:
+                    pcm.extend(bytes(2 * (rate * 13 // 100)))
+                pcm.extend(chunk.audio_int16_bytes)
+                if len(pcm) > rate * 2 * MAX_SECONDS:
+                    raise ValueError("Ответ Piper длиннее 60 секунд")
+
+        data = resample(pcm, rate, self.np)
+        if not any(data):
+            raise ValueError("Piper вернул пустой звук")
+        output = io.BytesIO()
+        with wave.open(output, "wb") as target:
+            target.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
+            target.writeframes(data)
+        return output.getvalue()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path, help="Локальный файл модели ONNX")
     parser.add_argument("--threads", type=int, choices=(1, 2), default=1, help="Число потоков CPU")
+    parser.add_argument("--rate", type=float, default=1.0, help="Темп относительно голоса модели")
     args = parser.parse_args()
     data = sys.stdin.buffer.read(ANSWER_BYTES + 1)
     if not data.strip() or len(data) > ANSWER_BYTES or b"\0" in data:
         raise SystemExit("Недопустимый текст ответа")
     try:
-        output = synthesize(args.model, data.decode("utf-8"), args.threads)
+        engine = PiperSynthesizer({"female": args.model}, threads=args.threads, rate=args.rate)
+        output = engine.synthesize(data.decode("utf-8"))
     except (OSError, ValueError, ImportError) as error:
         raise SystemExit(str(error)) from None
     sys.stdout.buffer.write(output)

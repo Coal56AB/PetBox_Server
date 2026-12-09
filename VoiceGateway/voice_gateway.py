@@ -732,6 +732,29 @@ def recognize(model, recognizer_factory, wav):
     return " ".join(part for part in parts if part)
 
 
+def corroborates_petbox_wake(transcript):
+    words = normalize_device_text(transcript).split()
+    return 1 <= len(words) <= 2 and all(
+        re.fullmatch(r"[а-я]{3}бокс", word) and word != "битбокс" for word in words)
+
+
+def recognize_petbox_wake(model, recognizer_factory, wav):
+    # Словарь Vosk содержит «пет» и «бокс» отдельно. Конкурирующие слова остаются допустимыми.
+    grammar = json.dumps(["пет бокс", "битбокс", "бит бокс", "бокс", "[unk]"], ensure_ascii=False)
+    with wave.open(io.BytesIO(wav), "rb") as sound:
+        pcm = sound.readframes(min(sound.getnframes(), 2 * WAV_RATE))
+    recognizer = recognizer_factory(model, WAV_RATE, grammar)
+    recognizer.SetWords(True)
+    accepted = recognizer.AcceptWaveform(pcm)
+    words = json.loads(recognizer.Result() if accepted else recognizer.FinalResult()).get("result", [])
+    if len(words) < 2:
+        return False
+    first, second = words[:2]
+    return (first["word"], second["word"]) == ("пет", "бокс") and first["start"] <= .4 and (
+        .18 <= second["end"] - first["start"] <= .9 and
+        min(first["conf"], second["conf"]) >= .85)
+
+
 def pcm_wav(pcm):
     output = io.BytesIO()
     with wave.open(output, "wb") as sound:
@@ -1595,6 +1618,15 @@ class SpeechHandler(BaseHTTPRequestHandler):
                 if self.headers.get_all(VOICE_WAKE_HEADER) == ["transcript"] and transcript.isprintable():
                     # Короткую реплику сравнивает с сохранённым именем сама колонка.
                     wake_text = normalize_device_text(transcript)
+                    wake_check = getattr(self.server, "music_wake_recognizer", None)
+                    if (wake_check and device_name(self.headers).casefold() == "петбокс" and
+                            corroborates_petbox_wake(wake_text)):
+                        try:
+                            if self.timed("recognition", wake_check, wav):
+                                wake_text = "петбокс"
+                                self.trace_update(music_transcript=wake_text)
+                        except (OSError, RuntimeError, TypeError, ValueError, KeyError) as error:
+                            self.trace_update(music_fallback_error=str(error))
                     if re.fullmatch(r"[a-zа-я0-9]+(?: [a-zа-я0-9]+){0,3}", wake_text):
                         wake_bytes = wake_text.encode("utf-8")
                         if len(wake_bytes) <= 64:
@@ -2158,6 +2190,8 @@ def main(path):
         server.vosk_model = vosk_model
         server.recognizer_factory = KaldiRecognizer if stt_backend == "vosk" else None
         server.music_recognizer = music_recognizer
+        server.music_wake_recognizer = (
+            lambda wav: recognize_petbox_wake(vosk_model, KaldiRecognizer, wav)) if music_recognizer else None
         server.gigaam = gigaam
         server.llama_endpoint = endpoint
         server.llama_model = model

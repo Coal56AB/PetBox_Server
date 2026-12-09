@@ -29,7 +29,7 @@ from Messages.message_server import (
     encode, fail, synthesize, unique_object, wav_duration,
 )
 from music_planner import PLANNER_INSTRUCTIONS, compile_music_plan
-from voice_music import named_music_sources
+from voice_music import named_music_sources, requested_music_start, source_start_command
 from voice_history import VoiceHistory
 from voice_cloud import CloudVoice, GroqTranscription, ResponseSocket
 from voice_llm import LlmPool
@@ -38,7 +38,7 @@ from voice_music import (CONTEXT_BYTES, CONTEXT_HEADER, FALLBACK_HINTS, MUSIC_LI
                          compound_music_request,
                          corroborates_command, direct_command, direct_device_command, fallback_words, is_action_request,
                          is_music_request, model_format, model_instructions, model_result, music_lookup_query, normalize_device_text,
-                         parse_context, small_number, track_number, unpack_context)
+                         parse_context, track_number, unpack_context, volume_command)
 from voice_research import TavilySearch, lookup_reference, research_intent
 
 
@@ -1340,6 +1340,9 @@ class SpeechHandler(BaseHTTPRequestHandler):
             fail(400, "invalid_voice_mode")
         music = modes[0] == "music"
         self.trace_update(voice_mode="music" if music else "dialogue")
+        entries = self.headers.get_all("X-PetBox-Dialogue-Entry", [])
+        if len(entries) == 1 and entries[0] in ("button", "music_wake", "quiet_wake", "followup", "manual", "barge"):
+            self.trace_update(dialogue_entry=entries[0])
         voice_types = self.headers.get_all(VOICE_TYPE_HEADER, ["auto"])
         if len(voice_types) != 1 or voice_types[0] not in ("auto", "message", "wish"):
             fail(400, "invalid_voice_type")
@@ -1545,6 +1548,17 @@ class SpeechHandler(BaseHTTPRequestHandler):
         command = direct_device_command(transcript, music)
         if music_planner and command and command.startswith("PLAN MUSIC"):
             command = None
+        unavailable_source = None
+        if music_planner and command is None:
+            source = requested_music_start(transcript)
+            if source:
+                command = source_start_command(source, catalog)
+                if command is None:
+                    unavailable_source = {
+                        "YANDEX": "Яндекс Музыка сейчас недоступна на колонке.",
+                        "VK": "VK Музыка сейчас недоступна на колонке.",
+                        "LOCAL": "Локальная музыка сейчас недоступна на колонке.",
+                    }[source]
         if not music_planner and command is None and catalog is not None:
             command = direct_command(transcript, catalog, allow_title=lookup_query is None and compound_lookup is None)
         if command:
@@ -1725,6 +1739,8 @@ class SpeechHandler(BaseHTTPRequestHandler):
                 answer = "Я не нашла подходящей статьи в Википедии. Попробуй уточнить запрос."
             else:
                 answer = "Поиск сейчас недоступен или не дал результатов."
+        if unavailable_source and answer is None and query is None:
+            answer = unavailable_source
         if answer is None or query is not None:
             token, history = self.server.conversations.resume(self.state_conversation or requested[0], capture_started)
             if self.state_conversation is not None:
@@ -1934,11 +1950,8 @@ class SpeechHandler(BaseHTTPRequestHandler):
                    (direct_device_command(text, True) if catalog is not None else None))
         if command:
             return command
-        match = re.fullmatch(r"(?:поставь |установи )?громкость (?:на )?([0-9а-я ]+?)(?: процент(?:а|ов)?)?", text)
-        volume = small_number(match[1]) if match else None
-        if volume is not None and 0 <= volume <= 100:
-            return f"PLAN VOLUME SET {volume}"
-        return None
+        volume = volume_command(text)
+        return f"PLAN {volume}" if volume else None
 
     def reply_music_plan(self, command, transcript, kind, token, history, selection=None, *, fallback=False):
         recorded = redact_music_command(command)

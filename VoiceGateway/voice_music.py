@@ -621,11 +621,17 @@ def calendar_command(text):
     return None
 
 
+def volume_command(text):
+    match = re.fullmatch(r"(?:поставь |установи )?громкость (?:на )?([0-9а-я ]+?)(?: процент(?:а|ов)?)?", text)
+    volume = small_number(match[1]) if match else None
+    return f"VOLUME SET {volume}" if volume is not None and 0 <= volume <= 100 else None
+
+
 def direct_device_command(text, background):
     text = normalize_device_text(text)
-    seek = seek_command(text)
-    if seek:
-        return pack_plan((seek,))
+    command = seek_command(text) or volume_command(text)
+    if command:
+        return pack_plan((command,))
     if background:
         return None
     opener, _, target = text.partition(" ")

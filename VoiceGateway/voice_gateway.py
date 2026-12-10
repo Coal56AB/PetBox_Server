@@ -855,27 +855,30 @@ class Conversations:
         while len(self.music_library_offsets) > CONVERSATION_LIMIT:
             self.music_library_offsets.popitem(last=False)
 
-    def remember_pcm(self, token, pcm, kind, caption):
+    def remember_pcm(self, token, pcm, kind, caption, auto_resumed=False):
         now = time.monotonic()
         self.expire(now)
-        self.pcm_replies[token] = (now + CONVERSATION_TTL_SECONDS, pcm, kind, caption)
+        self.pcm_replies[token] = (now + CONVERSATION_TTL_SECONDS, pcm, kind, caption, auto_resumed)
         self.pcm_replies.move_to_end(token)
         if len(self.pcm_replies) > CONVERSATION_LIMIT:
             self.pcm_replies.popitem(last=False)
 
-    def resume_pcm(self, token, played_frames):
+    def resume_pcm(self, token, played_frames, automatic=False):
         now = time.monotonic()
         self.expire(now)
-        reply = self.pcm_replies.pop(token, None)
+        reply = self.pcm_replies.get(token)
         if reply is None:
             return None
-        _, pcm, kind, caption = reply
+        _, pcm, kind, caption, auto_resumed = reply
+        if automatic and auto_resumed:
+            return None
+        self.pcm_replies.pop(token)
         offset = played_frames * 2
         if offset >= len(pcm):
             return None
         remaining = pcm[offset:]
         # Следующий отчет платы относится к этому остатку.
-        self.remember_pcm(token, remaining, kind, caption)
+        self.remember_pcm(token, remaining, kind, caption, auto_resumed or automatic)
         active = self.active.get(token)
         if active is not None:
             self.active[token] = (now + CONVERSATION_TTL_SECONDS, active[1])
@@ -1522,6 +1525,15 @@ class SpeechHandler(BaseHTTPRequestHandler):
                 catalog = dict(catalog, position_s=min(played, duration) if duration else played,
                                duration_s=duration, music_revision=revision, find_vk=bool(lookup and catalog.get("find")))
         conversation = self.state_conversation or requested[0]
+        # Нераспознанный шум один раз возвращает устройству остаток прерванного ответа.
+        if not music and not transcript and entries == ["barge"] and kind == "auto" and (
+                played_frames and pcm_reply and conversation not in (None, "new")):
+            resumed_pcm = self.server.conversations.resume_pcm(conversation, played_frames, automatic=True)
+            if resumed_pcm:
+                audio, previous_kind, caption = resumed_pcm
+                self.trace_update(route="reply_resume_noise", output="pcm16", played_reply_frames=played_frames)
+                self.reply(audio, REPLY_PCM_MEDIA, previous_kind, caption, conversation=conversation)
+                return
         if not music and normalize_device_text(transcript) in CONTINUE_VOICE:
             if played_frames is not None:
                 resumed_pcm = (self.server.conversations.resume_pcm(conversation, played_frames)

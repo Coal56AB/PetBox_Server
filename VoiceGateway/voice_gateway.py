@@ -263,6 +263,7 @@ REPLY_HEADER = "X-PetBox-Reply"
 REPLY_LIMIT_HEADER = "X-PetBox-Reply-Limit"
 REPLY_PLAYED_HEADER = "X-PetBox-Reply-Played"
 REPLY_PCM_MEDIA = "application/x-petbox-pcm16"
+REPLY_NOISE_RESUME_MIN_FRAMES = WAV_RATE  # Секунда прозвучавшего остатка перед повторным восстановлением
 REPLY_SEND_CHUNK_BYTES = 16_384
 ANSWER_MAX_BYTES = 96
 MODEL_RESPONSE_MAX_BYTES = 8192
@@ -870,7 +871,7 @@ class Conversations:
         if reply is None:
             return None
         _, pcm, kind, caption, auto_resumed = reply
-        if automatic and auto_resumed:
+        if automatic and auto_resumed and played_frames < REPLY_NOISE_RESUME_MIN_FRAMES:
             return None
         self.pcm_replies.pop(token)
         offset = played_frames * 2
@@ -1527,7 +1528,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
                 catalog = dict(catalog, position_s=min(played, duration) if duration else played,
                                duration_s=duration, music_revision=revision, find_vk=bool(lookup and catalog.get("find")))
         conversation = self.state_conversation or requested[0]
-        # Нераспознанный шум один раз возвращает устройству остаток прерванного ответа.
+        # Нераспознанный шум возвращает остаток, пока воспроизведение продвигается.
         if not music and not transcript and entries == ["barge"] and kind == "auto" and (
                 played_frames and pcm_reply and conversation not in (None, "new")):
             resumed_pcm = self.server.conversations.resume_pcm(conversation, played_frames, automatic=True)

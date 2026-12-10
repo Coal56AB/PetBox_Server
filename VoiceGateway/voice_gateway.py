@@ -2196,7 +2196,8 @@ def main(path):
             if not isinstance(model_path, str) or not model_path:
                 raise ValueError(f"В piper.{gender} требуется путь к модели ONNX")
             models[gender] = path.parent / model_path
-        piper = PiperSynthesizer(models, threads=settings.get("threads", 1), rate=settings.get("rate", 1.0))
+        piper = PiperSynthesizer(models, threads=settings.get("threads", 1), rate=settings.get("rate", 1.0),
+                                 male_clarity_eq=settings.get("male_clarity_eq", False))
     with VoiceServer((str(host), int(listen.get("port", 9443))), SpeechHandler) as server:
         server.tls = context
         server.device_auth = device_auth

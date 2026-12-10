@@ -366,6 +366,8 @@ MUSIC_COMMANDS.update({
 })
 MUSIC_NO_COMMAND = b"NO_COMMAND"
 LEGACY_STOP_PHRASES = {"останови музыку", "выключи музыку"}
+BARGE_WAIT_PHRASES = {"стой", "подожди", "стой подожди", "то подожди", "той подожди",
+                      "ты подожди", "тыподожди", "ой подожди"}
 TIME_QUESTIONS = {"который час", "сколько времени", "скажи время", "сколько сейчас времени",
                   "который сейчас час", "подскажи время"}
 DATE_QUESTIONS = {"какое сегодня число", "какая сегодня дата", "скажи дату", "какая сейчас дата"}
@@ -1645,6 +1647,14 @@ class SpeechHandler(BaseHTTPRequestHandler):
             return
         if not transcript:
             fail(422, "speech_not_recognized")
+        # После «подожди» устройство возвращается к слушанию без новой озвучки.
+        if entries == ["barge"] and kind == "auto" and (
+                transcript in BARGE_WAIT_PHRASES or re.fullmatch(r"[а-я] подожди", transcript)):
+            token, _ = self.server.conversations.resume(conversation, capture_started)
+            self.trace_update(route="barge_wait", output="text")
+            self.reply(MUSIC_NO_COMMAND, "text/plain; charset=utf-8", kind,
+                       conversation=self.state_conversation or token)
+            return
         if kind == "auto":
             kind = automatic_type(transcript, recognized=True)
 

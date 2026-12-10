@@ -18,6 +18,8 @@ GAIN_WINDOW_SAMPLES = RATE // 10  # 100 мс
 QUIET_RMS_LIMIT = 120  # Среднеквадратичная амплитуда PCM16
 QUIET_RMS_TARGET = 600  # Целевая амплитуда очень тихой речи
 QUIET_GAIN_MAX = 8  # Максимальный множитель
+FOLLOWUP_SHORT_SAMPLES = 3 * RATE  # Максимальная длительность короткого продолжения
+FOLLOWUP_LETTER_MIN_LOGPROB = -0.8  # Нижняя оценка единственной буквы
 
 
 def quiet_cut(pcm):
@@ -108,7 +110,7 @@ class GigaAm:
                                           providers=["CPUExecutionProvider"], sess_options=options)
         self._np = np
 
-    def _recognize_chunk(self, pcm):
+    def _recognize_chunk(self, pcm, *, followup=False):
         samples = self._np.frombuffer(pcm, dtype="<i2").astype(self._np.float32)
         if not samples.any():
             return ""
@@ -124,13 +126,24 @@ class GigaAm:
             peak = self._np.max(self._np.abs(samples))
             samples *= min(QUIET_GAIN_MAX, QUIET_RMS_TARGET / speech_rms, 32768 / peak)
         try:
-            return self._model.recognize(samples / 32768, sample_rate=RATE)
+            audio = samples / 32768
+            if followup and samples.size <= FOLLOWUP_SHORT_SAMPLES:
+                result = self._model.with_timestamps().recognize(audio, sample_rate=RATE)
+                # Слабая одиночная буква в коротком продолжении бывает остатком бытового шума.
+                if (re.fullmatch(r"[а-яё]", result.text.casefold().strip()) and result.logprobs and
+                        max(result.logprobs) < FOLLOWUP_LETTER_MIN_LOGPROB):
+                    return ""
+                return result.text
+            return self._model.recognize(audio, sample_rate=RATE)
         except Exception as error:
             raise RuntimeError("Ошибка распознавания GigaAM") from error
 
-    def recognize_pcm(self, pcm):
-        stream = self.stream()
+    def recognize_pcm(self, pcm, *, followup=False):
+        stream = self.stream(followup=followup)
         return " ".join(filter(None, (stream.feed(pcm), stream.finish())))
 
-    def stream(self):
-        return GigaAmStream(self._recognize_chunk)
+    def stream(self, *, followup=False):
+        recognize = self._recognize_chunk
+        if followup:
+            return GigaAmStream(lambda pcm: recognize(pcm, followup=True))
+        return GigaAmStream(recognize)

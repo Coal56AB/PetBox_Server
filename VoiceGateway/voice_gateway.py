@@ -1261,7 +1261,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
                 self.connection.settimeout(REQUEST_IDLE_SECONDS)
                 return
 
-    def recognize_stream(self, monitor, chunks):
+    def recognize_stream(self, monitor, chunks, *, followup=False):
         gigaam = getattr(self.server, "gigaam", None)
         started = time.monotonic()
         recognition_time = 0
@@ -1282,7 +1282,8 @@ class SpeechHandler(BaseHTTPRequestHandler):
 
         try:
             turn = time.monotonic()
-            recognizer = gigaam.stream() if gigaam is not None else self.server.recognizer_factory(
+            options = {"followup": True} if followup else {}
+            recognizer = gigaam.stream(**options) if gigaam is not None else self.server.recognizer_factory(
                 self.server.vosk_model, WAV_RATE)
             recognition_time += time.monotonic() - turn
             for pcm in chunks:
@@ -1463,7 +1464,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
                     catalog = parse_context(next(chunks))
                 except (StopIteration, ValueError):
                     fail(400, "invalid_music_context")
-            transcript = self.recognize_stream(monitor, chunks)
+            transcript = self.recognize_stream(monitor, chunks, followup=not music and entries == ["followup"])
         else:
             wav = self.timed("upload", self.body, CAPTURE_MAX_BYTES + context_size, "audio/wav")
             self.recording_finished_at = time.monotonic()
@@ -1507,8 +1508,9 @@ class SpeechHandler(BaseHTTPRequestHandler):
             try:
                 if gigaam is not None:
                     with wave.open(io.BytesIO(wav), "rb") as sound:
+                        options = {"followup": True} if not music and entries == ["followup"] else {}
                         transcript = self.timed("recognition", gigaam.recognize_pcm,
-                                                sound.readframes(sound.getnframes()))
+                                                sound.readframes(sound.getnframes()), **options)
                 elif self.server.recognizer_factory is not None:
                     transcript = self.timed("recognition", recognize,
                                             self.server.vosk_model, self.server.recognizer_factory, wav)

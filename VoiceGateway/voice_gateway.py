@@ -35,8 +35,8 @@ from voice_cloud import CloudVoice, GroqTranscription, ResponseSocket
 from voice_llm import LlmPool
 from voice_monitor import VoiceMonitor, start_monitor
 from voice_piper import PiperSynthesizer
-from voice_music import (CONTEXT_BYTES, CONTEXT_HEADER, FALLBACK_HINTS, MUSIC_LIBRARY, VK_PLAYLIST_PATTERN, MusicQuery, VoiceDecision, allows_action, command_from_model,
-                         compound_music_request,
+from voice_music import (CONTEXT_BYTES, CONTEXT_HEADER, FALLBACK_HINTS, MUSIC_LIBRARY, VK_PLAYLIST_PATTERN, MusicQuery,
+                         VoiceDecision, allows_action, apply_music_accounts, command_from_model, compound_music_request,
                          corroborates_command, direct_command, direct_device_command, fallback_words, is_action_request,
                          is_music_request, model_format, model_instructions, model_result, music_lookup_query, normalize_device_text,
                          parse_context, track_number, unpack_context, volume_command)
@@ -1495,6 +1495,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
                     self.send_payload(200, payload, "text/plain")
                     return
                 raise
+        catalog = apply_music_accounts(self.headers, catalog)
         gender = "male" if single_header(self.headers, GENDER_HEADER) == "male" else "female"
         model_options = {"name": device_name(fact_headers), "gender": gender,
                          "cloud": getattr(self.server, "cloud_llm", cloud)}

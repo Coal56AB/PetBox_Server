@@ -6,6 +6,7 @@ from typing import NamedTuple
 
 
 CONTEXT_HEADER = "X-PetBox-Music-Context"
+ACCOUNTS_HEADER = "X-PetBox-Music-Accounts"
 CONTEXT_BYTES = 32 + 33 * 96
 ORDERS = ("SINGLE", "TRACK", "SHUFFLE", "REPEAT")
 MUSIC_SOURCES = ("LOCAL", "YANDEX", "VK")
@@ -221,13 +222,30 @@ def parse_context(context):
     return catalog
 
 
+def apply_music_accounts(headers, catalog):
+    if catalog is None or "available_sources" not in catalog:
+        return catalog
+    values = headers.get_all(ACCOUNTS_HEADER, [])
+    if len(values) != 1 or not re.fullmatch(r"[0-7];[0-7]", values[0]):
+        return catalog
+    known, configured = map(int, values[0].split(";"))
+    updated = dict(catalog)
+    updated["known_sources"] = [source for index, source in enumerate(MUSIC_SOURCES)
+                                 if known & (1 << index)]
+    updated["configured_sources"] = [source for index, source in enumerate(MUSIC_SOURCES)
+                                     if configured & (1 << index)]
+    return updated
+
+
 def named_music_sources(text):
     text = normalize_device_text(text)
     return [source for source, name in SOURCE_NAMES.items() if re.search(rf"\b{name}\b", text)]
 
 
 def source_start_command(source, catalog):
-    if catalog is not None and source in catalog.get("available_sources", ()):
+    if catalog is not None and (source in catalog.get("available_sources", ()) or
+            (source in catalog.get("configured_sources", ()) and
+             source not in catalog.get("known_sources", ()))):
         return f"MUSIC START {source}"
     return None
 

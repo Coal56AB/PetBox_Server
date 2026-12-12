@@ -29,7 +29,7 @@ from Messages.message_server import (
     encode, fail, synthesize, unique_object, wav_duration,
 )
 from music_planner import PLANNER_INSTRUCTIONS, compile_music_plan
-from voice_music import named_music_sources, requested_music_start, source_start_command
+from voice_music import correct_music_service, named_music_sources, requested_music_start, source_start_command
 from voice_history import VoiceHistory
 from voice_cloud import CloudVoice, GroqTranscription, ResponseSocket
 from voice_llm import LlmPool
@@ -1556,6 +1556,8 @@ class SpeechHandler(BaseHTTPRequestHandler):
                        "text/plain; charset=utf-8", "message", conversation=conversation)
             return
         music_planner = not music and catalog is not None and getattr(self.server, "music_planner", False)
+        if music_planner:
+            transcript = correct_music_service(transcript)
         music_deadline = (self.recording_finished_at or time.monotonic()) + 10.5 if music_planner else None
         can_find = (not music and not music_planner and lookup is not None and catalog and catalog.get("find") and
                     "YANDEX" in catalog.get("available_sources", ()))

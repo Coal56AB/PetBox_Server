@@ -251,11 +251,8 @@ def source_start_command(source, catalog):
 
 
 def requested_music_start(text):
-    request = SOURCE_START.fullmatch(normalize_device_text(text))
+    request = SOURCE_START.fullmatch(normalize_device_text(correct_music_service(text)))
     if request:
-        # GigaAM иногда распознаёт «ВК» как «вок» в точной команде запуска.
-        if request[1] == "вок музыку":
-            return "VK"
         sources = named_music_sources(request[1])
         if len(sources) == 1:
             source = sources[0]
@@ -263,6 +260,13 @@ def requested_music_start(text):
             if re.fullmatch(rf"(?:{service}[ .-]*музыку|музыку (?:из |в |на )?{service})", request[1]):
                 return source
     return None
+
+
+def correct_music_service(text):
+    request = SOURCE_START.fullmatch(normalize_device_text(text))
+    if request and re.match(r"вока? музыку\b", request[1]):
+        return re.sub(r"\bвока?\s+музыку\b", "ВК Музыку", text, count=1, flags=re.IGNORECASE)
+    return text
 
 
 def music_lookup_query(text):

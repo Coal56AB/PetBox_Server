@@ -237,6 +237,10 @@ def request(endpoint, prompt, deadline, attempt):
             if limits:
                 attempt["limits"] = limits
             if response.status != 200:
+                if response.status == 400:
+                    # Отказ для одного запроса не отключает поставщика для остальных реплик.
+                    attempt["reason"] = "http_rejected"
+                    return None, 0
                 if auth and response.status == 401:
                     auth.invalidate(token)
                     attempt["reason"] = "oauth_expired"

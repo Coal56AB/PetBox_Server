@@ -249,8 +249,12 @@ def request(endpoint, prompt, deadline, attempt):
             data = response_bytes(response, sock, deadline)
         result = json.loads(data)
         answer = result["choices"][0]["message"]["content"]
-        if not isinstance(answer, str) or not answer.strip():
-            raise ValueError("empty_completion")
+        if not isinstance(answer, str):
+            raise ValueError("invalid_completion")
+        if not answer.strip():
+            # Пустая реплика отклоняет текущий запрос, следующий вопрос снова доступен.
+            attempt["reason"] = "empty_completion"
+            return None, 0
         if "response_format" in prompt:
             try:
                 decision = json.loads(answer)

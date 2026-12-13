@@ -1,0 +1,20 @@
+[Unit]
+Description=PetBox profile %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=petbox-voice
+Group=petbox-voice
+StateDirectory=petbox-profile-%i
+StateDirectoryMode=0700
+EnvironmentFile=/etc/petbox/profiles/%i/keys.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/srv/petbox/venv/bin/python -u /srv/petbox/app/Server/Main/main.py /etc/petbox/profiles/%i/server.json
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

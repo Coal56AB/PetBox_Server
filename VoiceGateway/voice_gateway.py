@@ -1681,7 +1681,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
         command = short_track or COMMANDS.get(transcript)
         if not pcm_reply and transcript in LEGACY_STOP_PHRASES:
             command = "пауза музыки"
-        if command is not None and (short_track or not (music_planner and command in MUSIC_ACTIONS)):
+        if command is not None:
             self.trace_update(route="command", answer=command, output="command")
             self.reply(command.encode("utf-8"), "text/plain; charset=utf-8", kind)
             return

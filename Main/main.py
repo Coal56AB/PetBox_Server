@@ -104,59 +104,10 @@ class Service:
     health_path: str = ""
 
 
-def prepare(path):
-    config = read_config(path)
-    fields = {"vkapi", "music_portal", "voice_gateway", "messages", "startup_timeout"}
-    if config.keys() - fields:
-        raise ValueError(f"Неизвестные поля: {', '.join(sorted(config.keys() - fields))}")
-    directory = path.parent
-    vk = section(config, "vkapi", {"session", "port", "executable"})
-    portal = section(config, "music_portal", {"bind", "port", "cert", "key", "session", "media_origin", "ffmpeg"})
-    voice = section(config, "voice_gateway", {"config", "llama_command", "music_lookup_url", "music_lookup_ca"})
-    timeout = config.get("startup_timeout", 180)
-    if type(timeout) is not int or not 1 <= timeout <= 3600:
-        raise ValueError("startup_timeout должен быть целым числом от 1 до 3600 секунд")
-
-    vk_port = port(vk, 9446)
-    vk_session = checked_path(vk, "session", directory, session=True)
-    vk_dir = SERVER / "VKAPI"
-    build = None
-    if "executable" in vk:
-        vk_executable = executable(string(vk, "executable"), directory)
-    else:
-        cargo = executable("cargo", directory)
-        manifest = vk_dir / "Cargo.toml"
-        target = vk_dir / "target"
-        build = [cargo, "build", "--release", "--locked", "--manifest-path", str(manifest),
-                 "--target-dir", str(target)]
-        vk_executable = str(target / "release" / ("petbox-vkapi.exe" if WINDOWS else "petbox-vkapi"))
-
-    portal_host = str(ipaddress.IPv4Address(portal.get("bind", "0.0.0.0")))
-    portal_port = port(portal, 9445)
-    portal_cert = checked_path(portal, "cert", directory)
-    portal_key = checked_path(portal, "key", directory)
-    portal_session = checked_path(portal, "session", directory, session=True)
-    if vk_session == portal_session:
-        raise ValueError("VKAPI и Яндекс Музыке нужны отдельные файлы сессий")
-    owner_token = secret("PETBOX_MUSIC_OWNER_TOKEN")
-    device_token = secret("PETBOX_MUSIC_DEVICE_TOKEN")
-    vk_token = secret("PETBOX_VKAPI_TOKEN")
-    if len({owner_token, device_token, vk_token}) != 3:
-        raise ValueError("Владельцу, колонке и VKAPI нужны разные ключи")
-    portal_script = TOOLS / "music_portal.py"
+def prepare_voice(voice, directory, portal_host, portal_port, portal_cert, owner_token):
     voice_script = SERVER / "VoiceGateway" / "voice_gateway.py"
-    for script in (portal_script, voice_script):
-        if not script.is_file():
-            raise ValueError(f"Не найден исходный файл службы: {script}")
-    portal_command = [sys.executable, "-u", str(portal_script), "--bind", portal_host,
-                      "--port", str(portal_port), "--cert", str(portal_cert), "--key", str(portal_key),
-                      "--session", str(portal_session), "--vkapi-origin", f"http://{LOOPBACK}:{vk_port}"]
-    if "media_origin" in portal:
-        ffmpeg = string(portal, "ffmpeg") if "ffmpeg" in portal else "ffmpeg"
-        portal_command += ["--media-origin", string(portal, "media_origin"), "--ffmpeg", executable(ffmpeg, directory)]
-    elif "ffmpeg" in portal:
-        raise ValueError("Для ffmpeg требуется music_portal.media_origin")
-
+    if not voice_script.is_file():
+        raise ValueError(f"Не найден исходный файл службы: {voice_script}")
     voice_path = checked_path(voice, "config", directory)
     voice_config = read_config(voice_path)
     listen = section(voice_config, "listen")
@@ -190,7 +141,7 @@ def prepare(path):
     backend = voice_config.get("llm_backend", default_backend)
     if backend not in ("local", "pool", "openai"):
         raise ValueError("Для llm_backend допустимы local, pool и openai")
-    services = []
+    model_service = None
     model_address = None
     if backend == "local":
         endpoint = urlsplit(string(voice_config, "llama_url"))
@@ -205,22 +156,86 @@ def prepare(path):
             if not isinstance(command, list) or not command or any(
                     not isinstance(arg, str) or not arg or "\0" in arg for arg in command):
                 raise ValueError("llama_command должен содержать список аргументов запуска llama-server")
-            services.append(Service("llama-server", [executable(command[0], directory), *command[1:]],
-                                    model_address, directory, {}, "/health"))
+            model_service = Service("llama-server", [executable(command[0], directory), *command[1:]],
+                                    model_address, directory, {}, "/health")
     elif "llama_command" in voice:
         raise ValueError("llama_command доступен для llm_backend=local")
-    services.extend([
+    voice_service = Service("Голосовой шлюз", [sys.executable, "-u", str(voice_script), str(voice_path)],
+                            (voice_host, voice_port), voice_path.parent,
+                            {"PETBOX_MUSIC_LOOKUP_URL": lookup_url, "PETBOX_MUSIC_LOOKUP_CA": str(lookup_ca),
+                             "PETBOX_MUSIC_OWNER_TOKEN": owner_token})
+    lookup_tls = ssl.create_default_context(cafile=str(lookup_ca))
+    return model_service, voice_service, model_address, lookup_tls, (lookup_host, portal_port)
+
+
+def prepare(path):
+    config = read_config(path)
+    fields = {"vkapi", "music_portal", "voice_gateway", "messages", "startup_timeout"}
+    if config.keys() - fields:
+        raise ValueError(f"Неизвестные поля: {', '.join(sorted(config.keys() - fields))}")
+    directory = path.parent
+    vk = section(config, "vkapi", {"session", "port", "executable"})
+    portal = section(config, "music_portal", {"bind", "port", "cert", "key", "session", "media_origin", "ffmpeg"})
+    timeout = config.get("startup_timeout", 180)
+    if type(timeout) is not int or not 1 <= timeout <= 3600:
+        raise ValueError("startup_timeout должен быть целым числом от 1 до 3600 секунд")
+
+    vk_port = port(vk, 9446)
+    vk_session = checked_path(vk, "session", directory, session=True)
+    vk_dir = SERVER / "VKAPI"
+    build = None
+    if "executable" in vk:
+        vk_executable = executable(string(vk, "executable"), directory)
+    else:
+        cargo = executable("cargo", directory)
+        manifest = vk_dir / "Cargo.toml"
+        target = vk_dir / "target"
+        build = [cargo, "build", "--release", "--locked", "--manifest-path", str(manifest),
+                 "--target-dir", str(target)]
+        vk_executable = str(target / "release" / ("petbox-vkapi.exe" if WINDOWS else "petbox-vkapi"))
+
+    portal_host = str(ipaddress.IPv4Address(portal.get("bind", "0.0.0.0")))
+    portal_port = port(portal, 9445)
+    portal_cert = checked_path(portal, "cert", directory)
+    portal_key = checked_path(portal, "key", directory)
+    portal_session = checked_path(portal, "session", directory, session=True)
+    if vk_session == portal_session:
+        raise ValueError("VKAPI и Яндекс Музыке нужны отдельные файлы сессий")
+    owner_token = secret("PETBOX_MUSIC_OWNER_TOKEN")
+    device_token = secret("PETBOX_MUSIC_DEVICE_TOKEN")
+    vk_token = secret("PETBOX_VKAPI_TOKEN")
+    if len({owner_token, device_token, vk_token}) != 3:
+        raise ValueError("Владельцу, колонке и VKAPI нужны разные ключи")
+    portal_script = TOOLS / "music_portal.py"
+    if not portal_script.is_file():
+        raise ValueError(f"Не найден исходный файл службы: {portal_script}")
+    portal_command = [sys.executable, "-u", str(portal_script), "--bind", portal_host,
+                      "--port", str(portal_port), "--cert", str(portal_cert), "--key", str(portal_key),
+                      "--session", str(portal_session), "--vkapi-origin", f"http://{LOOPBACK}:{vk_port}"]
+    if "media_origin" in portal:
+        ffmpeg = string(portal, "ffmpeg") if "ffmpeg" in portal else "ffmpeg"
+        portal_command += ["--media-origin", string(portal, "media_origin"), "--ffmpeg", executable(ffmpeg, directory)]
+    elif "ffmpeg" in portal:
+        raise ValueError("Для ffmpeg требуется music_portal.media_origin")
+
+    services = [
         Service("VKAPI", [vk_executable], (LOOPBACK, vk_port), vk_dir,
                 {"PETBOX_VKAPI_TOKEN": vk_token, "PETBOX_VKAPI_PORT": str(vk_port),
                  "PETBOX_VKAPI_SESSION": str(vk_session)}),
         Service("Музыкальный портал", portal_command, (portal_host, portal_port), directory,
                 {"PETBOX_VKAPI_TOKEN": vk_token, "PETBOX_MUSIC_OWNER_TOKEN": owner_token,
                  "PETBOX_MUSIC_DEVICE_TOKEN": device_token}),
-        Service("Голосовой шлюз", [sys.executable, "-u", str(voice_script), str(voice_path)],
-                (voice_host, voice_port), voice_path.parent,
-                {"PETBOX_MUSIC_LOOKUP_URL": lookup_url, "PETBOX_MUSIC_LOOKUP_CA": str(lookup_ca),
-                 "PETBOX_MUSIC_OWNER_TOKEN": owner_token}),
-    ])
+    ]
+    model_address = external_model = lookup_tls = lookup_address = None
+    if "voice_gateway" in config:
+        voice = section(config, "voice_gateway", {"config", "llama_command", "music_lookup_url", "music_lookup_ca"})
+        model_service, voice_service, model_address, lookup_tls, lookup_address = prepare_voice(
+            voice, directory, portal_host, portal_port, portal_cert, owner_token)
+        if model_service:
+            services.insert(0, model_service)
+        else:
+            external_model = model_address
+        services.append(voice_service)
     if "messages" in config:
         messages = section(config, "messages", {"config"})
         messages_path = checked_path(messages, "config", directory)
@@ -242,9 +257,7 @@ def prepare(path):
         for other, other_host, other_port in addresses[:index]:
             if number == other_port and (host == other_host or "0.0.0.0" in (host, other_host)):
                 raise ValueError(f"Общий порт {number} у служб {other} и {name}")
-    lookup_tls = ssl.create_default_context(cafile=str(lookup_ca))
-    lookup_address = (lookup_host, portal_port)
-    return build, services, model_address if "llama_command" not in voice else None, lookup_tls, lookup_address, timeout
+    return build, services, external_model, lookup_tls, lookup_address, timeout
 
 
 def accepting(address, health_path=""):

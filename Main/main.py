@@ -175,7 +175,8 @@ def prepare(path):
         raise ValueError(f"Неизвестные поля: {', '.join(sorted(config.keys() - fields))}")
     directory = path.parent
     vk = section(config, "vkapi", {"session", "port", "executable"})
-    portal = section(config, "music_portal", {"bind", "port", "cert", "key", "session", "media_origin", "ffmpeg"})
+    portal = section(config, "music_portal", {"bind", "port", "cert", "key", "session", "media_origin", "ffmpeg",
+                                               "yandex_assistant_url", "yandex_assistant_settings"})
     timeout = config.get("startup_timeout", 180)
     if type(timeout) is not int or not 1 <= timeout <= 3600:
         raise ValueError("startup_timeout должен быть целым числом от 1 до 3600 секунд")
@@ -212,6 +213,12 @@ def prepare(path):
     portal_command = [sys.executable, "-u", str(portal_script), "--bind", portal_host,
                       "--port", str(portal_port), "--cert", str(portal_cert), "--key", str(portal_key),
                       "--session", str(portal_session), "--vkapi-origin", f"http://{LOOPBACK}:{vk_port}"]
+    assistant_fields = {"yandex_assistant_url", "yandex_assistant_settings"}
+    if assistant_fields & portal.keys():
+        if not assistant_fields <= portal.keys():
+            raise ValueError("Для Music Assistant нужны локальный URL и файл настроек отдельного профиля")
+        portal_command += ["--yandex-assistant-url", string(portal, "yandex_assistant_url"),
+                           "--yandex-assistant-settings", str(checked_path(portal, "yandex_assistant_settings", directory))]
     if "media_origin" in portal:
         ffmpeg = string(portal, "ffmpeg") if "ffmpeg" in portal else "ffmpeg"
         portal_command += ["--media-origin", string(portal, "media_origin"), "--ffmpeg", executable(ffmpeg, directory)]

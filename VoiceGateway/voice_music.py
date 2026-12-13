@@ -264,8 +264,8 @@ def requested_music_start(text):
 
 def correct_music_service(text):
     request = SOURCE_START.fullmatch(normalize_device_text(text))
-    if request and re.match(r"вока? музыку\b", request[1]):
-        return re.sub(r"\bвока?\s+музыку\b", "ВК Музыку", text, count=1, flags=re.IGNORECASE)
+    if request and re.match(r"(?:вока?|вакам) музыку\b", request[1]):
+        return re.sub(r"\b(?:вока?|вакам)\s+музыку\b", "ВК Музыку", text, count=1, flags=re.IGNORECASE)
     return text
 
 

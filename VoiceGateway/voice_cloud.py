@@ -1,6 +1,8 @@
 """Подключение облачного распознавания, модели и синтеза к голосовому шлюзу."""
 
 from array import array
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 import http.client
 import io
 import json
@@ -8,6 +10,7 @@ import os
 import re
 import secrets
 import sys
+from threading import Lock
 import time
 import wave
 from urllib.parse import urlsplit
@@ -21,6 +24,9 @@ PCM_RATE = 24000
 MAX_AUDIO_SECONDS = 20
 MAX_TEXT_BYTES = 16_384
 TIMEOUT_SECONDS = 3
+TRANSCRIPTION_TIMEOUT_SECONDS = 5
+STT_DEFAULT_RETRY_SECONDS = 60
+STT_MAX_RETRY_SECONDS = 24 * 60 * 60
 SEARCH_TIMEOUT_SECONDS = 7
 SEARCH_RESPONSE_BYTES = 48_000
 
@@ -43,6 +49,46 @@ class ResponseSocket:
 
 class CloudConnection(ResponseSocket, http.client.HTTPSConnection):
     pass
+
+
+class TranscriptionRateLimit(RequestError):
+    def __init__(self, header):
+        super().__init__(502, "stt_cloud_failed")
+        try:
+            if header.isascii() and header.isdecimal():
+                delay = int(header)
+            else:
+                date = parsedate_to_datetime(header)
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=timezone.utc)
+                delay = date.timestamp() - time.time()
+        except (AttributeError, OSError, OverflowError, TypeError, ValueError):
+            delay = STT_DEFAULT_RETRY_SECONDS
+        self.retry_at = time.monotonic() + min(STT_MAX_RETRY_SECONDS, max(1, delay))
+
+
+class TranscriptionFallback:
+    def __init__(self, primary, reserve):
+        self.primary = primary
+        self.reserve = reserve
+        self.lock = Lock()
+        self.retry_at = 0
+
+    def recognize(self, wav, *, followup=False):
+        with self.lock:
+            use_primary = time.monotonic() >= self.retry_at
+        if use_primary:
+            try:
+                return self.primary(wav)
+            except TranscriptionRateLimit as error:
+                with self.lock:
+                    self.retry_at = max(self.retry_at, error.retry_at)
+            except RequestError as error:
+                if error.status not in (502, 504) or str(error) != "stt_cloud_failed":
+                    raise
+        if followup:
+            return self.reserve(wav, followup=True)
+        return self.reserve(wav)
 
 
 def resample_pcm(pcm, limit):
@@ -94,6 +140,8 @@ class TranscriptionApi:
                 raise TimeoutError
             sock.settimeout(remaining)
             with connection.getresponse() as response:
+                if response.status == 429 and error == "stt_cloud_failed":
+                    raise TranscriptionRateLimit(response.getheader("Retry-After"))
                 if response.status != 200:
                     raise RequestError(502, error)
                 data = bytearray()
@@ -124,7 +172,7 @@ class TranscriptionApi:
         payload.extend(wav)
         payload.extend(f"\r\n--{boundary}--\r\n".encode())
         raw = self.post(self.transcription_path, bytes(payload), "multipart/form-data; boundary=" + boundary,
-                        MAX_TEXT_BYTES, "stt_cloud_failed")
+                        MAX_TEXT_BYTES, "stt_cloud_failed", TRANSCRIPTION_TIMEOUT_SECONDS)
         try:
             transcript = json.loads(raw)["text"]
             return " ".join(re.findall(r"[а-яёa-z0-9]+", transcript.casefold()))

@@ -4,7 +4,7 @@ import base64
 from collections import OrderedDict
 from datetime import date, datetime, timedelta, timezone
 from email.message import Message
-from functools import lru_cache
+from functools import lru_cache, partial
 import http.client
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
@@ -31,7 +31,7 @@ from Messages.message_server import (
 from music_planner import PLANNER_INSTRUCTIONS, compile_music_plan
 from voice_music import correct_music_service, named_music_sources, requested_music_start, source_start_command
 from voice_history import VoiceHistory
-from voice_cloud import CloudVoice, GroqTranscription, ResponseSocket
+from voice_cloud import CloudVoice, GroqTranscription, ResponseSocket, TranscriptionFallback
 from voice_llm import LlmPool
 from voice_monitor import VoiceMonitor, start_monitor
 from voice_piper import PiperSynthesizer
@@ -735,6 +735,12 @@ def recognize(model, recognizer_factory, wav):
     if time.monotonic() >= deadline:
         fail(504, "stt_timeout")
     return " ".join(part for part in parts if part)
+
+
+def recognize_gigaam(gigaam, wav, *, followup=False):
+    with wave.open(io.BytesIO(wav), "rb") as sound:
+        options = {"followup": True} if followup else {}
+        return gigaam.recognize_pcm(sound.readframes(sound.getnframes()), **options)
 
 
 def corroborates_petbox_wake(transcript):
@@ -1507,15 +1513,15 @@ class SpeechHandler(BaseHTTPRequestHandler):
         if not stream and not resumed:
             if monitor is not None:
                 monitor.capture(self.trace, wav)
+            followup = not music and entries == ["followup"]
             try:
                 if gigaam is not None:
-                    with wave.open(io.BytesIO(wav), "rb") as sound:
-                        options = {"followup": True} if not music and entries == ["followup"] else {}
-                        transcript = self.timed("recognition", gigaam.recognize_pcm,
-                                                sound.readframes(sound.getnframes()), **options)
+                    transcript = self.timed("recognition", recognize_gigaam, gigaam, wav, followup=followup)
                 elif self.server.recognizer_factory is not None:
                     transcript = self.timed("recognition", recognize,
                                             self.server.vosk_model, self.server.recognizer_factory, wav)
+                elif isinstance(cloud_stt, TranscriptionFallback):
+                    transcript = self.timed("recognition", cloud_stt.recognize, wav, followup=followup)
                 else:
                     transcript = self.timed("recognition", cloud_stt.recognize, wav)
             except (OSError, RuntimeError, TypeError, ValueError, KeyError):
@@ -2171,8 +2177,12 @@ def main(path):
     music_fallback = config.get("music_vosk_fallback", False)
     if type(music_fallback) is not bool or (music_fallback and stt_backend != "gigaam"):
         raise ValueError("music_vosk_fallback допустим только с stt_backend=gigaam")
+    cloud_fallback = config.get("cloud_stt_fallback")
+    if "cloud_stt_fallback" in config and (
+            cloud_fallback not in ("vosk", "gigaam") or stt_backend not in ("cloud", "groq")):
+        raise ValueError("cloud_stt_fallback принимает vosk или gigaam с stt_backend=cloud или groq")
     gigaam, vosk_model, KaldiRecognizer, music_recognizer = None, None, None, None
-    if stt_backend == "vosk" or music_fallback:
+    if stt_backend == "vosk" or music_fallback or cloud_fallback == "vosk":
         from vosk import KaldiRecognizer, Model
 
         model_path = config.get("vosk_model")
@@ -2189,20 +2199,32 @@ def main(path):
         def music_recognizer(wav):
             return recognize(vosk_model, grammar_recognizer, wav)
 
-    if stt_backend == "vosk":
-        asr_label = Path(model_path).name
-    elif stt_backend == "gigaam":
+    if stt_backend == "gigaam" or cloud_fallback == "gigaam":
         from voice_asr import GigaAm
 
         model_path = config.get("gigaam_model")
         if not isinstance(model_path, str) or not model_path.strip():
             raise ValueError("gigaam_model должен содержать путь к экспорту GigaAM")
-        gigaam = GigaAm(path.parent / model_path)
+        if cloud_fallback == "gigaam":
+            gigaam_reserve = GigaAm(path.parent / model_path, threads=1)
+        else:
+            gigaam = GigaAm(path.parent / model_path)
+
+    if stt_backend == "vosk":
+        asr_label = Path(model_path).name
+    elif stt_backend == "gigaam":
         asr_label = "GigaAM v3 CTC INT8"
         if music_fallback:
             asr_label += " / Vosk для команд"
     else:
         asr_label = cloud_stt.stt_model
+        if cloud_fallback == "vosk":
+            cloud_stt = TranscriptionFallback(
+                cloud_stt.recognize, lambda wav, followup=False: recognize(vosk_model, KaldiRecognizer, wav))
+            asr_label += " / резерв Vosk"
+        elif cloud_fallback == "gigaam":
+            cloud_stt = TranscriptionFallback(cloud_stt.recognize, partial(recognize_gigaam, gigaam_reserve))
+            asr_label += " / резерв GigaAM v3 CTC INT8"
     if llm_backend == "local":
         endpoint = model_endpoint(config["llama_url"])
         model = config["llama_model"]

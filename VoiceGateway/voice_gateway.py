@@ -1521,7 +1521,8 @@ class SpeechHandler(BaseHTTPRequestHandler):
                     transcript = self.timed("recognition", recognize,
                                             self.server.vosk_model, self.server.recognizer_factory, wav)
                 elif isinstance(cloud_stt, TranscriptionFallback):
-                    transcript = self.timed("recognition", cloud_stt.recognize, wav, followup=followup)
+                    transcript = self.timed("recognition", cloud_stt.recognize, wav, followup=followup,
+                                            quiet_wake=not music and entries == ["quiet_wake"])
                 else:
                     transcript = self.timed("recognition", cloud_stt.recognize, wav)
             except (OSError, RuntimeError, TypeError, ValueError, KeyError):
@@ -2223,7 +2224,8 @@ def main(path):
                 cloud_stt.recognize, lambda wav, followup=False: recognize(vosk_model, KaldiRecognizer, wav))
             asr_label += " / резерв Vosk"
         elif cloud_fallback == "gigaam":
-            cloud_stt = TranscriptionFallback(cloud_stt.recognize, partial(recognize_gigaam, gigaam_reserve))
+            cloud_stt = TranscriptionFallback(cloud_stt.recognize, partial(recognize_gigaam, gigaam_reserve),
+                                              check_quiet_speech=stt_backend == "groq")
             asr_label += " / резерв GigaAM v3 CTC INT8"
     if llm_backend == "local":
         endpoint = model_endpoint(config["llama_url"])

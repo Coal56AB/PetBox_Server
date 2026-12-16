@@ -15,6 +15,29 @@ from voice_gateway import SpeechHandler, main, pcm_wav
 
 
 class VoiceCloudCheck(unittest.TestCase):
+    def test_quiet_wake_checks_cloud_text_against_local_speech(self):
+        wav = b"example wav"
+        primary = Mock(return_value="продолжение следует")
+        reserve = Mock(return_value="")
+        transcription = TranscriptionFallback(primary, reserve, check_quiet_speech=True)
+        self.assertEqual(transcription.recognize(wav, quiet_wake=True), "")
+        reserve.assert_called_once_with(wav, followup=True)
+
+        reserve.return_value = "так"
+        self.assertEqual(transcription.recognize(wav, quiet_wake=True), "")
+        self.assertEqual(transcription.recognize(wav, followup=True), "")
+
+        primary.return_value = "который сейчас час"
+        reserve.return_value = "который час"
+        self.assertEqual(transcription.recognize(wav, quiet_wake=True), "который сейчас час")
+
+        primary.return_value = reserve.return_value = "да"
+        self.assertEqual(transcription.recognize(wav, quiet_wake=True), "да")
+
+        reserve.reset_mock()
+        self.assertEqual(transcription.recognize(wav), "да")
+        reserve.assert_not_called()
+
     def test_rate_limit_uses_local_reserve_until_retry_after_expires(self):
         with patch.dict(os.environ, {"PETBOX_TEST_STT_KEY": "test-key"}):
             primary = GroqTranscription({"key_env": "PETBOX_TEST_STT_KEY"})

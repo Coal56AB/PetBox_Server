@@ -68,24 +68,34 @@ class TranscriptionRateLimit(RequestError):
 
 
 class TranscriptionFallback:
-    def __init__(self, primary, reserve):
+    def __init__(self, primary, reserve, *, check_quiet_speech=False):
         self.primary = primary
         self.reserve = reserve
+        self.check_quiet_speech = check_quiet_speech
         self.lock = Lock()
         self.retry_at = 0
 
-    def recognize(self, wav, *, followup=False):
+    def recognize(self, wav, *, followup=False, quiet_wake=False):
         with self.lock:
             use_primary = time.monotonic() >= self.retry_at
         if use_primary:
             try:
-                return self.primary(wav)
+                transcript = self.primary(wav)
             except TranscriptionRateLimit as error:
                 with self.lock:
                     self.retry_at = max(self.retry_at, error.retry_at)
             except RequestError as error:
                 if error.status not in (502, 504) or str(error) != "stt_cloud_failed":
                     raise
+            else:
+                if transcript and self.check_quiet_speech and (quiet_wake or followup):
+                    # В паузах диалога Whisper иногда достраивает бытовой шум до реплики.
+                    local = self.reserve(wav, followup=True).casefold().replace("ё", "е")
+                    words = set(re.findall(r"[а-яa-z0-9]{3,}", local))
+                    primary = transcript.casefold().replace("ё", "е")
+                    if not (local and (primary == local or words.intersection(re.findall(r"[а-яa-z0-9]{3,}", primary)))):
+                        return ""
+                return transcript
         if followup:
             return self.reserve(wav, followup=True)
         return self.reserve(wav)

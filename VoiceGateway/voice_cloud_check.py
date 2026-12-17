@@ -28,6 +28,14 @@ class VoiceCloudCheck(unittest.TestCase):
         primary.assert_called_once_with(wav)
         reserve.assert_not_called()
 
+    def test_quiet_candidate_discards_isolated_fragments(self):
+        primary = Mock(return_value="а")
+        candidate = Mock(side_effect=[("на", False), ("А?", True)])
+        transcription = TranscriptionFallback(primary, Mock(), check_quiet_speech=True, quiet_candidate=candidate)
+        self.assertEqual(transcription.recognize(b"wood creak", quiet_wake=True), "")
+        self.assertEqual(transcription.recognize(b"wood creak", followup=True), "")
+        primary.assert_not_called()
+
     def test_barge_prefers_local_recognizer_and_keeps_empty_result(self):
         wav = b"example wav"
         primary = Mock(return_value="спасибо")

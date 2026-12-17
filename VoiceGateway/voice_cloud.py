@@ -67,6 +67,10 @@ class TranscriptionRateLimit(RequestError):
         self.retry_at = time.monotonic() + min(STT_MAX_RETRY_SECONDS, max(1, delay))
 
 
+QUIET_INCOMPLETE_WORDS = frozenset({"а", "и", "но", "ну", "э", "эм", "м", "мм", "о",
+                                    "в", "на", "из", "до", "за", "над", "под", "от", "к", "у", "с"})
+
+
 class TranscriptionFallback:
     def __init__(self, primary, reserve, *, check_quiet_speech=False, local_barge=False, quiet_candidate=None):
         self.primary = primary
@@ -88,6 +92,9 @@ class TranscriptionFallback:
         if self.quiet_candidate is not None and (quiet_wake or followup):
             try:
                 candidate, confident = self.quiet_candidate(wav)
+                # Частица или предлог в тихом окне не образуют самостоятельный запрос.
+                if candidate and candidate.casefold().strip(" .!?,") in QUIET_INCOMPLETE_WORDS:
+                    return ""
                 if confident:
                     return candidate
             except (OSError, RuntimeError):
@@ -106,6 +113,8 @@ class TranscriptionFallback:
             else:
                 if transcript and self.check_quiet_speech and (quiet_wake or followup):
                     # В паузах диалога Whisper иногда достраивает бытовой шум до реплики.
+                    if transcript.casefold().strip(" .!?,") in QUIET_INCOMPLETE_WORDS:
+                        return ""
                     local = candidate if candidate is not None else self.reserve(wav, followup=True)
                     local = local.casefold().replace("ё", "е")
                     words = set(re.findall(r"[а-яa-z0-9]{3,}", local))

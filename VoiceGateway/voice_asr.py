@@ -21,6 +21,8 @@ QUIET_GAIN_MAX = 8  # Максимальный множитель
 FOLLOWUP_SHORT_SAMPLES = 3 * RATE  # Максимальная длительность короткого продолжения
 FOLLOWUP_LETTER_MIN_LOGPROB = -0.8  # Нижняя оценка единственной буквы
 FAST_SPEECH_SAMPLES = 5 * RATE  # Предел одной короткой реплики для оценки уверенности
+FAST_TOKEN_LOGPROB = -0.35  # Нижняя оценка токена в короткой фразе
+FAST_SENTENCE_LOGPROB = -0.08  # Средняя оценка связной фразы с неуверенным токеном
 
 
 def quiet_cut(pcm):
@@ -159,7 +161,10 @@ class GigaAm:
         if (len(words) == 1 and re.fullmatch(r"[а-яё]", words[0]) and len(result.logprobs) > 0 and
                 max(result.logprobs) < FOLLOWUP_LETTER_MIN_LOGPROB):
             return "", True
-        confident = len(words) >= 2 and len(result.logprobs) > 0 and min(result.logprobs) >= -0.35
+        confident = len(words) >= 2 and len(result.logprobs) > 0 and min(result.logprobs) >= FAST_TOKEN_LOGPROB
+        # Один неуверенный токен в связной фразе не задерживает её на второй модели.
+        if not confident and len(result.logprobs) and sum(len(word) >= 3 for word in words) >= 4:
+            confident = sum(result.logprobs) / len(result.logprobs) >= FAST_SENTENCE_LOGPROB
         return " ".join(words), not words or confident
 
     def recognize_pcm(self, pcm, *, followup=False):

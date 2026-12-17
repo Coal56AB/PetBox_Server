@@ -1021,7 +1021,7 @@ def model_answer(endpoint, model, text, history=(), trace=None, facts=None, cata
         f"О себе говори от первого лица, в {self_gender} роде. Назови себя только если спросили твоё имя. "
         "На бытовую реплику отвечай прямо. Если разговор уже идёт, продолжай его с учётом предыдущих реплик. "
         "Не повторяй свои недавние формулировки и не предлагай помощь в конце каждого ответа. "
-        "На непонятный запрос задай короткое уточнение. Обычно отвечай одной законченной фразой до 20 слов. "
+        "На непонятный запрос задай короткое уточнение. По умолчанию отвечай одним предложением до 12 слов. "
         "Если пользователь просит подробно, ответ может быть длиннее. Пиши без разметки. "
         "На приветствие или «как дела» ответь по смыслу беседы. "
         "Если нужных для ответа данных нет, скажи об этом без догадок."
@@ -1377,7 +1377,31 @@ class SpeechHandler(BaseHTTPRequestHandler):
         self.trace_update(response_bytes=len(payload))
 
     def supports_pcm(self):
-        return self.server.recognizer_factory is not None or getattr(self.server, "gigaam", None) is not None
+        return (self.server.recognizer_factory is not None or getattr(self.server, "gigaam", None) is not None
+                or (getattr(self.server, "cloud_stt_streaming", False)
+                    and isinstance(getattr(self.server, "cloud_stt", None), TranscriptionFallback)))
+
+    def recognize_cloud_stream(self, monitor, chunks, recognizer, entry):
+        # Соединение и передача идут во время речи. Проверки облачной расшифровки общие с WAV.
+        def receive():
+            audio = bytearray()
+            for block in chunks:
+                audio.extend(block)
+                if monitor is not None:
+                    monitor.progress(self.trace, "upload", len(audio))
+            return audio
+
+        audio = self.timed("upload", receive)
+        self.trace_update(request_bytes=len(audio))
+        wav = pcm_wav(audio)
+        if monitor is not None and audio:
+            monitor.capture(self.trace, wav)
+            monitor.progress(self.trace, "recognition")
+        try:
+            return self.timed("recognition", recognizer.recognize, wav, followup=entry == "followup",
+                              quiet_wake=entry == "quiet_wake", barge=entry == "barge") if audio else ""
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+            fail(503, "stt_failed")
 
     def reply(self, payload, media, kind, caption=None, conversation=None):
         headers = [("X-PetBox-Voice-Type", kind)]
@@ -1500,7 +1524,10 @@ class SpeechHandler(BaseHTTPRequestHandler):
                     catalog = parse_context(next(chunks))
                 except (StopIteration, ValueError):
                     fail(400, "invalid_music_context")
-            transcript = self.recognize_stream(monitor, chunks, followup=not music and entries == ["followup"])
+            if gigaam is None and self.server.recognizer_factory is None:
+                transcript = self.recognize_cloud_stream(monitor, chunks, cloud_stt, entries[0] if entries else None)
+            else:
+                transcript = self.recognize_stream(monitor, chunks, followup=entries == ["followup"])
         else:
             wav = self.timed("upload", self.body, CAPTURE_MAX_BYTES + context_size, "audio/wav")
             self.recording_finished_at = time.monotonic()
@@ -2266,10 +2293,13 @@ def main(path):
         model_path = config.get("gigaam_model")
         if not isinstance(model_path, str) or not model_path.strip():
             raise ValueError("gigaam_model должен содержать путь к экспорту GigaAM")
+        threads = config.get("gigaam_threads", 1 if cloud_fallback == "gigaam" else 2)
+        if type(threads) is not int or threads not in (1, 2):
+            raise ValueError("Для GigaAM допустимы один или два потока CPU")
         if cloud_fallback == "gigaam":
-            gigaam_reserve = GigaAm(path.parent / model_path, threads=1)
+            gigaam_reserve = GigaAm(path.parent / model_path, threads=threads)
         else:
-            gigaam = GigaAm(path.parent / model_path)
+            gigaam = GigaAm(path.parent / model_path, threads=threads)
 
     if stt_backend == "vosk":
         asr_label = Path(model_path).name
@@ -2316,6 +2346,7 @@ def main(path):
         server.device_auth = device_auth
         server.cloud = cloud
         server.cloud_stt = cloud_stt
+        server.cloud_stt_streaming = config.get("cloud_stt_streaming", False) is True
         server.cloud_tts = cloud if tts_backend == "openai" else None
         server.cloud_llm = cloud if llm_backend == "openai" else None
         server.llm = llm

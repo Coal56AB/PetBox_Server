@@ -15,6 +15,31 @@ from voice_gateway import SpeechHandler, main, pcm_wav
 
 
 class VoiceCloudCheck(unittest.TestCase):
+    def test_confident_quiet_candidate_avoids_cloud_and_uncertain_one_is_reused(self):
+        wav = b"example wav"
+        primary = Mock(return_value="который сейчас час")
+        reserve = Mock()
+        candidate = Mock(side_effect=[("который час", True), ("", True), ("который час", False)])
+        transcription = TranscriptionFallback(primary, reserve, check_quiet_speech=True, quiet_candidate=candidate)
+        self.assertEqual(transcription.recognize(wav, quiet_wake=True), "который час")
+        self.assertEqual(transcription.recognize(wav, followup=True), "")
+        primary.assert_not_called()
+        self.assertEqual(transcription.recognize(wav, quiet_wake=True), "который сейчас час")
+        primary.assert_called_once_with(wav)
+        reserve.assert_not_called()
+
+    def test_barge_prefers_local_recognizer_and_keeps_empty_result(self):
+        wav = b"example wav"
+        primary = Mock(return_value="спасибо")
+        reserve = Mock(side_effect=["который сейчас час", "", RuntimeError("unavailable")])
+        transcription = TranscriptionFallback(primary, reserve, local_barge=True)
+        self.assertEqual(transcription.recognize(wav, barge=True), "который сейчас час")
+        self.assertEqual(transcription.recognize(wav, barge=True), "")
+        primary.assert_not_called()
+        reserve.assert_called_with(wav, followup=True)
+        self.assertEqual(transcription.recognize(wav, barge=True), "спасибо")
+        primary.assert_called_once_with(wav)
+
     def test_quiet_wake_checks_cloud_text_against_local_speech(self):
         wav = b"example wav"
         primary = Mock(return_value="продолжение следует")
@@ -109,6 +134,7 @@ class VoiceCloudCheck(unittest.TestCase):
             path.write_text(json.dumps(config), encoding="utf-8")
             groq.return_value.recognize.side_effect = RequestError(502, "stt_cloud_failed")
             gigaam.return_value.recognize_pcm.return_value = "поставь музыку на паузу"
+            gigaam.return_value.recognize_candidate.return_value = None, False
             main(path)
             gigaam.assert_called_once_with(path.resolve().parent / "gigaam", threads=1)
 

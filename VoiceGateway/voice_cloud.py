@@ -68,14 +68,30 @@ class TranscriptionRateLimit(RequestError):
 
 
 class TranscriptionFallback:
-    def __init__(self, primary, reserve, *, check_quiet_speech=False):
+    def __init__(self, primary, reserve, *, check_quiet_speech=False, local_barge=False, quiet_candidate=None):
         self.primary = primary
         self.reserve = reserve
         self.check_quiet_speech = check_quiet_speech
+        self.local_barge = local_barge
+        self.quiet_candidate = quiet_candidate
         self.lock = Lock()
         self.retry_at = 0
 
-    def recognize(self, wav, *, followup=False, quiet_wake=False):
+    def recognize(self, wav, *, followup=False, quiet_wake=False, barge=False):
+        if barge and self.local_barge:
+            try:
+                # На записи перебивания CTC сохраняет реплику без догадки по остатку ответа.
+                return self.reserve(wav, followup=True)
+            except (OSError, RuntimeError):
+                pass
+        candidate = None
+        if self.quiet_candidate is not None and (quiet_wake or followup):
+            try:
+                candidate, confident = self.quiet_candidate(wav)
+                if confident:
+                    return candidate
+            except (OSError, RuntimeError):
+                pass
         with self.lock:
             use_primary = time.monotonic() >= self.retry_at
         if use_primary:
@@ -90,13 +106,16 @@ class TranscriptionFallback:
             else:
                 if transcript and self.check_quiet_speech and (quiet_wake or followup):
                     # В паузах диалога Whisper иногда достраивает бытовой шум до реплики.
-                    local = self.reserve(wav, followup=True).casefold().replace("ё", "е")
+                    local = candidate if candidate is not None else self.reserve(wav, followup=True)
+                    local = local.casefold().replace("ё", "е")
                     words = set(re.findall(r"[а-яa-z0-9]{3,}", local))
                     primary = transcript.casefold().replace("ё", "е")
                     if not (local and (primary == local or words.intersection(re.findall(r"[а-яa-z0-9]{3,}", primary)))):
                         return ""
                 return transcript
-        if followup:
+        if candidate is not None:
+            return candidate
+        if followup or (barge and self.local_barge):
             return self.reserve(wav, followup=True)
         return self.reserve(wav)
 

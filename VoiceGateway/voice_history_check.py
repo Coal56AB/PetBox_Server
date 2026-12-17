@@ -37,6 +37,28 @@ class VoiceHistoryCheck(unittest.TestCase):
         with patch("voice_history.time.time", return_value=180):
             self.assertEqual(VoiceHistory(self.path).load("first"), ())
 
+    def test_memory_selects_recent_and_related_excerpts_after_restart(self):
+        memory = VoiceHistory(self.path)
+        with patch("voice_history.time.time", return_value=100):
+            memory.remember_exchange("luna", "old", "На выходных наблюдали сову", "Запомнила.")
+            for index in range(5):
+                memory.remember_exchange("luna", "other", f"Обсудили погоду {index}", "Было солнечно.")
+            memory.remember_exchange("luna", "current", "Разговор о снегопаде", "Сегодня холодно.")
+            memory.remember_exchange("musya", "old", "Мы наблюдали сову в парке", "Запомнила.")
+            memory.remember_exchange("luna", "shorten", "начало " + "середина " * 85 + "важный конец",
+                                      "голова " + "слово " * 90 + "заметка после")
+        with patch("voice_history.time.time", return_value=100 + 2 * 86400):
+            recent = VoiceHistory(self.path).recall("luna", "current", "Что знаешь про сову?")
+        self.assertIn("На выходных наблюдали сову", [item["question"] for item in recent])
+        self.assertNotIn("Мы наблюдали сову в парке", [item["question"] for item in recent])
+        self.assertNotIn("Разговор о снегопаде", [item["question"] for item in recent])
+        self.assertTrue(recent[-1]["question"].endswith("важный конец"))
+        self.assertTrue(recent[-1]["answer"].endswith("заметка после"))
+        self.assertLessEqual(len(recent[-1]["question"]), 260)
+        self.assertLessEqual(len(recent[-1]["answer"]), 340)
+        with patch("voice_history.time.time", return_value=100 + 30 * 86400):
+            self.assertEqual(VoiceHistory(self.path).recall("luna", "current", "Что знаешь про сову?"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

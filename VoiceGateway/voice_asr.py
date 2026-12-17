@@ -20,6 +20,7 @@ QUIET_RMS_TARGET = 600  # Целевая амплитуда очень тихо�
 QUIET_GAIN_MAX = 8  # Максимальный множитель
 FOLLOWUP_SHORT_SAMPLES = 3 * RATE  # Максимальная длительность короткого продолжения
 FOLLOWUP_LETTER_MIN_LOGPROB = -0.8  # Нижняя оценка единственной буквы
+FAST_SPEECH_SAMPLES = 5 * RATE  # Предел одной короткой реплики для оценки уверенности
 
 
 def quiet_cut(pcm):
@@ -110,10 +111,10 @@ class GigaAm:
                                           providers=["CPUExecutionProvider"], sess_options=options)
         self._np = np
 
-    def _recognize_chunk(self, pcm, *, followup=False):
+    def _audio(self, pcm):
         samples = self._np.frombuffer(pcm, dtype="<i2").astype(self._np.float32)
         if not samples.any():
-            return ""
+            return None
         if len(samples) < MIN_INFERENCE_SAMPLES:
             samples = self._np.pad(samples, (0, MIN_INFERENCE_SAMPLES - len(samples)))
         # Умеренное усиление действует только на очень тихие участки целиком.
@@ -125,9 +126,14 @@ class GigaAm:
         if 0 < speech_rms < QUIET_RMS_LIMIT:
             peak = self._np.max(self._np.abs(samples))
             samples *= min(QUIET_GAIN_MAX, QUIET_RMS_TARGET / speech_rms, 32768 / peak)
+        return samples / 32768
+
+    def _recognize_chunk(self, pcm, *, followup=False):
+        audio = self._audio(pcm)
+        if audio is None:
+            return ""
         try:
-            audio = samples / 32768
-            if followup and samples.size <= FOLLOWUP_SHORT_SAMPLES:
+            if followup and audio.size <= FOLLOWUP_SHORT_SAMPLES:
                 result = self._model.with_timestamps().recognize(audio, sample_rate=RATE)
                 # Слабая одиночная буква в коротком продолжении бывает остатком бытового шума.
                 if (re.fullmatch(r"[а-яё]", result.text.casefold().strip()) and result.logprobs and
@@ -137,6 +143,24 @@ class GigaAm:
             return self._model.recognize(audio, sample_rate=RATE)
         except Exception as error:
             raise RuntimeError("Ошибка распознавания GigaAM") from error
+
+    def recognize_candidate(self, pcm):
+        """Короткая уверенная реплика готова сразу, спорная ждёт сверки с облаком."""
+        if len(pcm) > FAST_SPEECH_SAMPLES * FRAME_BYTES:
+            return None, False
+        audio = self._audio(pcm)
+        if audio is None:
+            return "", True
+        try:
+            result = self._model.with_timestamps().recognize(audio, sample_rate=RATE)
+        except Exception as error:
+            raise RuntimeError("Ошибка распознавания GigaAM") from error
+        words = re.findall(r"[а-яёa-z0-9]+", result.text.casefold())
+        if (len(words) == 1 and re.fullmatch(r"[а-яё]", words[0]) and len(result.logprobs) > 0 and
+                max(result.logprobs) < FOLLOWUP_LETTER_MIN_LOGPROB):
+            return "", True
+        confident = len(words) >= 2 and len(result.logprobs) > 0 and min(result.logprobs) >= -0.35
+        return " ".join(words), not words or confident
 
     def recognize_pcm(self, pcm, *, followup=False):
         stream = self.stream(followup=followup)

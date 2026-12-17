@@ -1,6 +1,7 @@
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPSConnection
+import json
 from pathlib import Path
 import ssl
 import subprocess
@@ -11,8 +12,8 @@ import unittest
 from unittest.mock import patch
 
 from voice_gateway import (
-    CONVERSATION_HEADER, NAME_HEADER, REPLY_HEADER, REPLY_PCM_MEDIA, STREAM_MEDIA, VOICE_STATE_HEADER,
-    Conversations, SpeechHandler, VoiceServer, pcm_wav,
+    CONTEXT_HEADER, CONVERSATION_HEADER, NAME_HEADER, REPLY_HEADER, REPLY_PCM_MEDIA, STREAM_MEDIA, VOICE_STATE_HEADER,
+    Conversations, SpeechHandler, VoiceServer, conversation_memory_scope, pcm_wav,
 )
 from voice_history import VoiceHistory
 
@@ -47,14 +48,16 @@ class VoiceGatewayCheck(unittest.TestCase):
         self.server_tls.load_cert_chain(certificate, key)
         self.client_tls = ssl.create_default_context(cafile=str(certificate))
 
-    def start_gateway(self, name, recognize, synthesize):
+    def start_gateway(self, name, recognize, synthesize, *, memory_path=None, profile=None):
         server = VoiceServer(("127.0.0.1", 0), SpeechHandler)
         self.addCleanup(server.server_close)
         auth = "Basic " + base64.b64encode(f"petbox:{name * 32}".encode("ascii")).decode("ascii")
-        store = VoiceHistory(self.directory / f"{name}.sqlite3")
+        store = VoiceHistory(memory_path or self.directory / f"{name}.sqlite3")
         server.tls = self.server_tls
         server.device_auth = auth.encode("ascii")
-        server.conversations = Conversations(store)
+        scope = conversation_memory_scope(self.directory / profile, server.device_auth) if profile else None
+        server.conversations = Conversations(store, memory_scope=scope)
+        server.music_planner = profile is not None
         server.gigaam = SimpleNamespace(stream=lambda: Recognition(recognize))
         server.recognizer_factory = None
         server.llama_endpoint = None
@@ -66,7 +69,7 @@ class VoiceGatewayCheck(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return server.server_port, auth, store
 
-    def speech(self, port, auth, pcm, *, token="new", name=None):
+    def speech(self, port, auth, pcm, *, token="new", name=None, catalog=b""):
         headers = {
             "Authorization": auth,
             "Content-Type": STREAM_MEDIA,
@@ -76,9 +79,11 @@ class VoiceGatewayCheck(unittest.TestCase):
         }
         if name is not None:
             headers[NAME_HEADER] = name
+        if catalog:
+            headers[CONTEXT_HEADER] = str(len(catalog))
         client = HTTPSConnection("127.0.0.1", port, context=self.client_tls, timeout=5)
         try:
-            client.request("POST", "/speech", [pcm], headers, encode_chunked=True)
+            client.request("POST", "/speech", [catalog, pcm] if catalog else [pcm], headers, encode_chunked=True)
             response = client.getresponse()
             return response.status, response.headers, response.read()
         finally:
@@ -103,6 +108,82 @@ class VoiceGatewayCheck(unittest.TestCase):
 
     def test_parallel_synthesis(self):
         self.check_overlap("synthesis")
+
+    def test_persistent_memory_with_catalog_keeps_new_tokens_and_isolates_profiles(self):
+        memory = self.directory / "shared.sqlite3"
+        catalog = "23;0;0;0;0;3;1\nУтренний мотив\0".encode()
+        phrases = ("я люблю наблюдать за совами", "какая птица мне нравится", "а что именно",
+                   "дай музыке отдохнуть", "ты уверена", "мы это обсуждали")
+        audio = b"\x05\x00"
+
+        def recognize(pcm):
+            return phrases[pcm[0]]
+
+        def synthesize(spoken, gender):
+            return pcm_wav(audio)
+
+        first_port, auth, _ = self.start_gateway("Alpha", recognize, synthesize, memory_path=memory,
+                                                profile="alpha.json")
+        prompts = []
+
+        def complete(endpoint, prompt, **options):
+            prompts.append(prompt)
+            messages = prompt["messages"]
+            phrase = messages[-1]["content"]
+            system = messages[0]["content"]
+            has_memory = "recent_conversations" in system
+            self.assertIn("response_format", prompt)
+            steps = []
+            if phrase == phrases[0]:
+                self.assertFalse(has_memory)
+                answer = "Ты любишь сов."
+            elif phrase == phrases[1]:
+                self.assertEqual(len(messages), 2)
+                self.assertIn(phrases[0], system)
+                self.assertIn("Ты любишь сов.", system)
+                answer = "Ты рассказывала про сов."
+            elif phrase == phrases[2]:
+                self.assertIn("Ты рассказывала про сов.", messages[-2]["content"])
+                self.assertIn(phrases[0], system)
+                answer = "Про наблюдение за птицами."
+            elif phrase == phrases[3]:
+                self.assertFalse(has_memory)
+                steps = [{"action": "MUSIC_PAUSE", "index": 0, "query": None}]
+                answer = ""
+            elif phrase == phrases[4]:
+                # Модель ошибочно предлагает команду после чтения старого контекста.
+                if has_memory:
+                    steps = [{"action": "MUSIC_PAUSE", "index": 0, "query": None}]
+                answer = "" if has_memory else "Давай уточним."
+            else:
+                self.assertFalse(has_memory)
+                answer = "Пока нет."
+            content = json.dumps({"steps": steps, "answer": answer}, ensure_ascii=False)
+            return json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+
+        with patch("voice_gateway.local_completion", side_effect=complete):
+            first = self.speech(first_port, auth, b"\x00\x00", name="Alpha", catalog=catalog)
+            first_token = self.assert_reply(first, "Ты любишь сов.", audio)
+            restarted, _, store = self.start_gateway("Alpha", recognize, synthesize, memory_path=memory,
+                                                     profile="alpha.json")
+            fresh = self.speech(restarted, auth, b"\x01\x00", name="Alpha", catalog=catalog)
+            token = self.assert_reply(fresh, "Ты рассказывала про сов.", audio)
+            self.assertNotEqual(token, first_token)
+            self.assertEqual(store.load(token), ((phrases[1], "Ты рассказывала про сов."),))
+            follow = self.speech(restarted, auth, b"\x02\x00", token=token)
+            self.assertEqual(self.assert_reply(follow, "Про наблюдение за птицами.", audio), token)
+            command = self.speech(restarted, auth, b"\x03\x00", name="Alpha", catalog=catalog)
+            self.assertEqual(command[2], b"PLAN MUSIC PAUSE")
+            before = len(prompts)
+            fallback = self.speech(restarted, auth, b"\x04\x00", name="Alpha", catalog=catalog)
+            self.assert_reply(fallback, "Давай уточним.", audio)
+            self.assertEqual(len(prompts) - before, 2)
+            for name, profile in (("Beta", "alpha.json"), ("Alpha", "beta.json")):
+                other, other_auth, _ = self.start_gateway(name, recognize, synthesize, memory_path=memory,
+                                                         profile=profile)
+                reply = self.speech(other, other_auth, b"\x05\x00", name=name, catalog=catalog)
+                self.assert_reply(reply, "Пока нет.", audio)
+        self.assertIsNone(conversation_memory_scope(self.directory / "alpha.json", None))
 
     def check_overlap(self, stage):
         alpha_started = Event()

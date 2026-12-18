@@ -1,0 +1,27 @@
+[Unit]
+Description=PetBox web portal
+After=network.target petbox-settings.service
+Wants=petbox-settings.service
+
+[Service]
+Type=simple
+User=petbox-settings
+Group=petbox-settings
+WorkingDirectory=/srv/petbox/app/Server/Web
+EnvironmentFile=/etc/petbox/web.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/srv/petbox/venv/bin/python -u /srv/petbox/app/Server/Web/main.py /etc/petbox/web.json
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/petbox-settings
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

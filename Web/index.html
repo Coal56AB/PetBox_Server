@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>PetBox</title>
+  <link rel="stylesheet" href="/web/style.css">
+  <script defer src="/web/app.js"></script>
+</head>
+<body>
+  <main id="auth" class="auth-shell" hidden>
+    <div class="auth-card">
+      <div class="brand"><span class="pet-icon" aria-hidden="true"></span><strong>PetBox</strong></div>
+      <h1 id="auth-title">Вход в PetBox</h1>
+      <p class="muted" id="auth-description">Управляйте своей колонкой с любого устройства.</p>
+      <form id="auth-form">
+        <label>Логин<input name="login" required minlength="3" maxlength="48" autocomplete="username" pattern="[A-Za-z0-9._\-]+"></label>
+        <label>Пароль<input name="password" type="password" required minlength="10" maxlength="128" autocomplete="current-password"></label>
+        <div id="auth-error" class="notice error" role="alert" hidden></div>
+        <button class="primary" type="submit" id="auth-submit">Войти</button>
+      </form>
+      <button id="auth-switch" class="text-button">Создать аккаунт</button>
+    </div>
+  </main>
+  <div id="workspace" class="workspace" hidden>
+    <aside class="sidebar">
+      <div class="brand"><span class="pet-icon" aria-hidden="true"></span><strong>PetBox</strong></div>
+      <div class="side-section">
+        <div class="side-heading">Колонки</div>
+        <div id="device-list" class="device-list"></div>
+        <button id="pair-open" class="nav-button" hidden><span aria-hidden="true">＋</span> Привязать колонку</button>
+      </div>
+      <div class="account">
+        <div class="avatar" id="account-avatar"></div>
+        <div class="account-name"><strong id="account-name"></strong><small id="account-role"></small></div>
+        <button id="password-open" class="icon-button password-button" title="Сменить пароль" aria-label="Сменить пароль">Пароль</button>
+        <button id="logout" class="icon-button" title="Выйти" aria-label="Выйти">↪</button>
+      </div>
+    </aside>
+    <main class="main">
+      <header class="topbar">
+        <div><p class="eyebrow" id="section-label">Управление колонкой</p><h1 id="page-title">Колонки</h1></div>
+        <button id="refresh" class="secondary" hidden>↻ Обновить</button>
+      </header>
+      <div id="global-notice" class="notice" role="status" hidden></div>
+      <nav id="tabs" class="tabs" aria-label="Разделы колонки" hidden></nav>
+      <div id="content" class="content" aria-live="polite"></div>
+    </main>
+  </div>
+  <dialog id="pair-dialog">
+    <form id="pair-form">
+      <h2>Привязать колонку</h2>
+      <p>Откройте на дисплее колонки <strong>Подключение → Удалённый доступ</strong>. Отсканируйте QR-код или введите код с экрана.</p>
+      <label>Код привязки<input name="code" placeholder="XXXX-XXXX-XXXX" maxlength="14" required autocomplete="off" spellcheck="false"></label>
+      <div id="pair-error" class="notice error" role="alert" hidden></div>
+      <div class="dialog-actions"><button type="button" class="secondary" id="pair-cancel">Отмена</button><button type="submit" class="primary">Привязать</button></div>
+    </form>
+  </dialog>
+  <dialog id="confirm-dialog">
+    <form method="dialog">
+      <h2 id="confirm-title"></h2><p id="confirm-text"></p>
+      <div class="dialog-actions"><button class="secondary" value="cancel">Отмена</button><button class="danger" id="confirm-action" value="confirm">Отвязать</button></div>
+    </form>
+  </dialog>
+  <dialog id="password-dialog">
+    <form id="password-form">
+      <h2>Сменить пароль</h2>
+      <p>Другие сеансы этого аккаунта будут завершены.</p>
+      <label>Текущий пароль<input name="current" type="password" required autocomplete="current-password" minlength="10" maxlength="128"></label>
+      <label>Новый пароль<input name="password" type="password" required autocomplete="new-password" minlength="10" maxlength="128"></label>
+      <label>Повторите пароль<input name="repeat" type="password" required autocomplete="new-password" minlength="10" maxlength="128"></label>
+      <div id="password-error" class="notice error" role="alert" hidden></div>
+      <div class="dialog-actions"><button type="button" class="secondary" id="password-cancel">Отмена</button><button type="submit" class="primary">Сменить</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

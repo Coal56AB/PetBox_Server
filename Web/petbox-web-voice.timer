@@ -1,0 +1,11 @@
+[Unit]
+Description=Check queued PetBox voice profile changes
+
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=10s
+AccuracySec=1s
+Unit=petbox-web-voice.service
+
+[Install]
+WantedBy=timers.target

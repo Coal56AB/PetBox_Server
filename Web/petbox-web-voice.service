@@ -1,0 +1,21 @@
+[Unit]
+Description=Apply authorised PetBox voice profiles
+After=petbox-web.service
+Wants=petbox-web.service
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/srv/petbox/app/Server/Web
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/srv/petbox/venv/bin/python -u /srv/petbox/app/Server/Web/voice_profiles.py /etc/petbox/web-voice-profiles.json
+TimeoutStartSec=240
+UMask=0077
+NoNewPrivileges=yes
+AmbientCapabilities=CAP_SETUID CAP_SETGID
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/petbox-settings /var/lib/petbox-web /etc/petbox/voice /etc/petbox/profiles/musya
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6

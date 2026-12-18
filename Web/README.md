@@ -1,0 +1,132 @@
+# Веб-портал PetBox
+
+Единая страница владельца и администратора. Использует существующую очередь удалённых настроек, код привязки с дисплея, локальные мониторы голосовых шлюзов и музыкальные порталы. Веб-процесс слушает только loopback. Установка HTTPS, маршрутизация Nginx и действующие устройства описаны в документации основного проекта.
+
+Для поиска города в настройках погоды веб-процесс обращается по HTTPS к photon.komoot.io. В браузере отображается список подходящих мест с фильтром по стране.
+
+## Запуск
+
+Python 3.10+ без дополнительных пакетов. Создайте за пределами репозитория конфигурацию, например /etc/petbox/web.json. Укажите зарегистрированные идентификаторы из существующей конфигурации удалённых настроек и тот же каталог SQLite.
+
+```json
+{
+  "origin": "https://194-87-1-82.sslip.io",
+  "port": 9462,
+  "data_dir": "/var/lib/petbox-settings",
+  "devices": ["first", "second"],
+  "profiles": {
+    "first": {
+      "label": "Луна",
+      "voice_monitor": "http://127.0.0.1:8765",
+      "voice_status": "/var/lib/petbox-web/voice-luna.json",
+      "voice_presets": [
+        {"id": "default", "label": "Groq + локальный резерв"},
+        {"id": "local", "label": "Локальный GigaAM"}
+      ],
+      "music_origin": "https://127.0.0.1:9445",
+      "music_ca": "/etc/petbox/music-ca.pem",
+      "music_token_env": "PETBOX_WEB_MUSIC_FIRST"
+    },
+    "second": {
+      "label": "Муся",
+      "voice_monitor": "http://127.0.0.1:8766",
+      "voice_status": "/var/lib/petbox-web/voice-musya.json",
+      "voice_presets": [
+        {"id": "default", "label": "Groq + локальный резерв"},
+        {"id": "local", "label": "Локальный GigaAM"}
+      ],
+      "music_origin": "https://127.0.0.1:9455",
+      "music_ca": "/etc/petbox/web-musya-music-ca.pem",
+      "music_token_env": "PETBOX_WEB_MUSIC_SECOND"
+    }
+  }
+}
+```
+
+Исправьте пути сертификатов в соответствии с фактическими локальными HTTPS-сессиями; сертификат должен подтверждать адрес в music_origin. В переменные PETBOX_WEB_MUSIC_FIRST и PETBOX_WEB_MUSIC_SECOND передайте только соответствующие ключи музыкальных устройств, без ключей владельца, шлюзов и поставщиков моделей.
+
+Альтернативно вместо data_dir, devices и origin можно передать settings_config с путём действующей конфигурации удалённых настроек. При отдельном непривилегированном процессе предпочтителен первый вариант, при котором ему не нужны токены устройств.
+
+Создайте администратора интерактивно:
+
+```sh
+sudo -u petbox-settings python Server/Web/main.py /etc/petbox/web.json --create-admin admin
+python Server/Web/main.py /etc/petbox/web.json
+```
+
+Сервис работает от пользователя, имеющего доступ на чтение и запись существующей базы /var/lib/petbox-settings/remote_settings.sqlite3 и на чтение выделенного конфигурационного файла, публичных сертификатов и опубликованных статусов. Владелец регистрирует отдельный аккаунт и привязывает одну колонку через QR из меню «Подключение → Удалённый доступ». Пароль можно сменить в веб-портале. Если текущий пароль утерян, оператор сервера использует команду sudo -u petbox-settings python Server/Web/main.py /etc/petbox/web.json --reset-password LOGIN, которая завершает все сеансы аккаунта.
+
+Nginx передаёт /, /settings и /web/* новому приложению HTTP на 127.0.0.1:9462. Для /web/ обязательно задайте proxy_set_header X-Real-IP $remote_addr; сохраняя исходный Origin. Оставьте существующие /api/device/settings и /api/device/pair на сервисе удалённых настроек. Закройте публикацию старых браузерных маршрутов /api/settings и /api/pair на обоих публичных именах. Служба устройства продолжает регистрировать одноразовый код в существующей таблице, а портал атомарно погашает его при привязке аккаунта. Старые cookie удаляются при привязке. Музыкальные маршруты /device/* и /api/yandex/*, /api/vk/* остаются на существующих порталах.
+
+## Голосовые профили
+
+Для чтения текущих настроек и переключения администратором создайте отдельную конфигурацию исполнителя, доступную на запись только root. Пример /etc/petbox/web-voice-profiles.json:
+
+```json
+{
+  "database": "/var/lib/petbox-settings/remote_settings.sqlite3",
+  "devices": {
+    "first": {
+      "voice_config": "/etc/petbox/voice/config.json",
+      "voice_status": "/var/lib/petbox-web/voice-luna.json",
+      "voice_monitor": "http://127.0.0.1:8765",
+      "unit": "petbox-voice.service",
+      "presets": {
+        "default": {"changes": {
+          "stt_backend": "groq",
+          "cloud_stt_fallback": "gigaam",
+          "cloud_stt_streaming": true,
+          "gigaam_threads": 2
+        }},
+        "local": {"changes": {
+          "stt_backend": "gigaam",
+          "cloud_stt_fallback": null,
+          "cloud_stt_streaming": false,
+          "gigaam_threads": 2
+        }}
+      }
+    },
+    "second": {
+      "voice_config": "/etc/petbox/profiles/musya/voice.json",
+      "voice_status": "/var/lib/petbox-web/voice-musya.json",
+      "voice_monitor": "http://127.0.0.1:8766",
+      "unit": "petbox-profile\u0040musya.service",
+      "presets": {
+        "default": {"changes": {
+          "stt_backend": "groq",
+          "cloud_stt_fallback": "gigaam",
+          "cloud_stt_streaming": true,
+          "gigaam_threads": 1
+        }},
+        "local": {"changes": {
+          "stt_backend": "gigaam",
+          "cloud_stt_fallback": null,
+          "cloud_stt_streaming": false,
+          "gigaam_threads": 2
+        }}
+      }
+    }
+  }
+}
+```
+
+Убедитесь, что оба профиля имеют действующие пути моделей GigaAM и данные доступа Groq. Список llm_order может менять порядок уже настроенных поставщиков в пуле, в формате provider/model. piper_rate меняет темп в пределах 0,75–1,5. Допустимые значения backend определены в voice_profiles.py. Параметры, модели и пути, нужные конкретному варианту, должны быть настроены заранее в штатной конфигурации. Удаление fallback при переходе на локальный ASR обязательно.
+
+Создайте каталог /var/lib/petbox-web с владельцем root и правами 0755, затем выполните:
+
+```sh
+python Server/Web/voice_profiles.py /etc/petbox/web-voice-profiles.json
+```
+
+Установите petbox-web.service, petbox-web-voice.service и petbox-web-voice.timer из этого каталога в /etc/systemd/system, затем systemctl daemon-reload и systemctl enable --now petbox-web.service petbox-web-voice.timer. Секреты музыки задаются в /etc/petbox/web.env с правами 0600. Таймер запускает один экземпляр обработчика каждые 10 с. Веб-процесс публикует только идентификатор устройства и предустановленного профиля в SQLite. Исполнитель проверяет их по собственному защищённому списку и ограниченным полям изменений, перезапускает только соответствующий голосовой сервис, проверяет его локальный монитор. При ошибке восстанавливает прежнюю конфигурацию, при прерванном выполнении использует временную резервную копию. Опубликованные JSON содержат только названия текущих моделей, backend и параметры без ключей. Веб-процесс не должен иметь права чтения оригинальных voice.json или право выполнять systemctl через sudo.
+
+Новые владельцы получают роль owner. Администратор создаётся только CLI. Токены сессий и коды привязки хранятся хешированными; пароль — PBKDF2-SHA256. Закрытые API требуют сессии, изменение — точный Origin и CSRF. Для ограничения попыток входа необходим корректный X-Real-IP от Nginx. Анонимные /api/pair и /api/settings не должны быть доступны извне после переключения маршрутизации.
+
+## Проверки
+
+```text
+python Server/Web/test_web.py
+node --check Server/Web/app.js
+```
+
+В тесте используются временная SQLite и локальный HTTP-сервер. Проверяется погашение истёкших и использованных кодов, исключительность привязки, изоляция владельцев, CSRF, администратор, совместимость очереди и ограничения выбора голосового профиля. Проверка штатных upstream и TLS выполняется на сервере после запуска.

@@ -132,7 +132,10 @@ class VoiceGatewayCheck(unittest.TestCase):
             phrase = messages[-1]["content"]
             system = messages[0]["content"]
             has_memory = "recent_conversations" in system
-            self.assertIn("response_format", prompt)
+            if phrase == phrases[1]:
+                self.assertNotIn("response_format", prompt)
+            else:
+                self.assertIn("response_format", prompt)
             steps = []
             if phrase == phrases[0]:
                 self.assertFalse(has_memory)
@@ -158,7 +161,8 @@ class VoiceGatewayCheck(unittest.TestCase):
             else:
                 self.assertFalse(has_memory)
                 answer = "Пока нет."
-            content = json.dumps({"steps": steps, "answer": answer}, ensure_ascii=False)
+            content = (json.dumps({"steps": steps, "answer": answer}, ensure_ascii=False)
+                       if "response_format" in prompt else answer)
             return json.dumps({"choices": [{"message": {"content": content}}]}).encode()
 
         with patch("voice_gateway.local_completion", side_effect=complete):

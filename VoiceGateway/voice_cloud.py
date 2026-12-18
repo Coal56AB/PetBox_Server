@@ -1,6 +1,7 @@
 """Подключение облачного распознавания, модели и синтеза к голосовому шлюзу."""
 
 from array import array
+from concurrent.futures import FIRST_COMPLETED, Future, wait as wait_futures
 from datetime import timezone
 from email.utils import parsedate_to_datetime
 import http.client
@@ -10,13 +11,15 @@ import os
 import re
 import secrets
 import sys
-from threading import Lock
+from threading import Lock, Thread
 import time
 import wave
 from urllib.parse import urlsplit
 
 import petbox_shared  # Настраивает импорт общих модулей PetBox.
 from Messages.message_server import RequestError, WAV_FRAMES, WAV_RATE
+from voice_asr import (FAST_SPEECH_SAMPLES, FRAME_BYTES, LONG_CANDIDATE_SAMPLES, LONG_SENTENCE_WORDS, PREPARE_WAIT_SECONDS,
+                       PreparationJob, PreparedSpeech)
 
 
 HOST = "api.openai.com"
@@ -71,27 +74,384 @@ QUIET_INCOMPLETE_WORDS = frozenset({"а", "и", "но", "ну", "э", "эм", "�
                                     "в", "на", "из", "до", "за", "над", "под", "от", "к", "у", "с"})
 
 
+def corroborates_quiet_speech(local, primary):
+    local = local.casefold().replace("ё", "е")
+    primary = primary.casefold().replace("ё", "е")
+    if not local:
+        return False
+    if local == primary:
+        return True
+    local_words = set(re.findall(r"[а-яa-z0-9]{3,}", local))
+    primary_words = set(re.findall(r"[а-яa-z0-9]{3,}", primary))
+    if local_words.intersection(primary_words):
+        return True
+    # Различие окончаний совпавших русских слов не отвергает подтверждённую реплику.
+    for left in local_words:
+        for right in primary_words:
+            if re.fullmatch(r"[а-я]{5,}", left) and re.fullmatch(r"[а-я]{5,}", right):
+                common = len(os.path.commonprefix((left, right)))
+                if common >= 5 and max(len(left), len(right)) - common <= 3:
+                    return True
+    return False
+
+
+def corroborates_isolated_tail(local, primary):
+    words = re.findall(r"[а-яa-z0-9]+", local.casefold().replace("ё", "е"))
+    heard = re.findall(r"[а-яa-z0-9]+", primary.casefold().replace("ё", "е"))
+    return words == heard and sum(len(word) >= 3 for word in words) >= LONG_SENTENCE_WORDS
+
+
+def corroborates_independent_long(local, independent, confidence):
+    words = re.findall(r"[а-яa-z0-9]+", local.casefold().replace("ё", "е"))
+    heard = re.findall(r"[а-яa-z0-9]+", independent.casefold().replace("ё", "е"))
+    if not confidence >= .75 or len(words) != len(heard):
+        return False
+    exact = sum(left == right and len(left) >= 3 for left, right in zip(words, heard))
+    differences = [(left, right) for left, right in zip(words, heard) if left != right]
+    if exact < LONG_SENTENCE_WORDS or len(differences) > 1:
+        return False
+    if not differences:
+        return True
+    left, right = differences[0]
+    common = len(os.path.commonprefix((left, right)))
+    return (re.fullmatch(r"[а-я]{5,}", left) is not None and re.fullmatch(r"[а-я]{5,}", right) is not None and
+            common >= 5 and max(len(left), len(right)) - common <= 3)
+
+
 class TranscriptionFallback:
-    def __init__(self, primary, reserve, *, check_quiet_speech=False, local_barge=False, quiet_candidate=None):
+    def __init__(self, primary, reserve, *, check_quiet_speech=False, local_barge=False, quiet_candidate=None,
+                 prepared_candidate=None, independent_candidate=None):
         self.primary = primary
         self.reserve = reserve
         self.check_quiet_speech = check_quiet_speech
         self.local_barge = local_barge
         self.quiet_candidate = quiet_candidate
+        self.prepared_candidate = prepared_candidate
+        self.independent_candidate = independent_candidate
         self.lock = Lock()
+        self.prepare_lock = Lock()
+        self.primary_lock = Lock()
         self.retry_at = 0
 
-    def recognize(self, wav, *, followup=False, quiet_wake=False, barge=False):
+    def prepare_stream(self, entry, wav_from_pcm):
+        barge = entry == "barge" and self.local_barge
+        if not barge and (entry not in ("quiet_wake", "button", "followup") or self.quiet_candidate is None):
+            return None
+
+        def prepare(pcm, cancelled, remember):
+            if cancelled():
+                return None
+            wav = wav_from_pcm(pcm)
+            if barge:
+                text = self.reserve(wav, followup=True)
+                return text, len(text.split()) >= 2, False
+            if self.prepared_candidate is not None:
+                return self.prepared_candidate(wav, cancelled=cancelled, remember=remember)
+            return self.quiet_candidate(wav)
+
+        def submit(audio, size):
+            # Один работающий проход на профиль, без очереди и ожидания в сетевом потоке.
+            if not self.prepare_lock.acquire(blocking=False):
+                return None
+            try:
+                return PreparationJob(bytes(memoryview(audio)[:size]), prepare, self.prepare_lock)
+            except BaseException:
+                self.prepare_lock.release()
+                raise
+
+        return PreparedSpeech(None, FAST_SPEECH_SAMPLES if barge else LONG_CANDIDATE_SAMPLES,
+                              submit=submit, wav_from_pcm=wav_from_pcm)
+
+    def local(self, recognize, *args, **kwargs):
+        with self.prepare_lock:
+            return recognize(*args, **kwargs)
+
+    def local_after_prepare(self, recognize, *args, **kwargs):
+        if not self.prepare_lock.acquire(timeout=PREPARE_WAIT_SECONDS):
+            raise RequestError(503, "stt_busy")
+        try:
+            return recognize(*args, **kwargs)
+        finally:
+            self.prepare_lock.release()
+
+    @staticmethod
+    def note(trace, **fields):
+        if trace is not None:
+            trace.update(fields)
+
+    def primary_result(self, wav, trace=None):
+        with self.lock:
+            use_primary = time.monotonic() >= self.retry_at
+        if use_primary:
+            if not self.primary_lock.acquire(blocking=False):
+                self.note(trace, stt_primary_status="busy", stt_primary_ms=0)
+                return None
+            started = time.monotonic()
+            try:
+                result = self.primary(wav)
+                self.note(trace, stt_primary_status="ok" if result else "empty")
+                return result
+            except TranscriptionRateLimit as error:
+                self.note(trace, stt_primary_status="rate_limit")
+                with self.lock:
+                    self.retry_at = max(self.retry_at, error.retry_at)
+            except RequestError as error:
+                self.note(trace, stt_primary_status=str(error), stt_primary_http=error.status)
+                if error.status not in (502, 504) or str(error) != "stt_cloud_failed":
+                    raise
+            finally:
+                self.note(trace, stt_primary_ms=round((time.monotonic() - started) * 1000))
+                self.primary_lock.release()
+        else:
+            self.note(trace, stt_primary_status="cooldown", stt_primary_ms=0)
+        return None
+
+    def traced_local(self, trace, purpose, recognize, *args, **kwargs):
+        started = time.monotonic()
+        try:
+            return self.local_after_prepare(recognize, *args, **kwargs)
+        finally:
+            if trace is not None:
+                trace.setdefault("stt_local_passes", []).append({"purpose": purpose,
+                    "ms": round((time.monotonic() - started) * 1000)})
+
+    def note_candidate(self, trace, prepared, candidate):
+        raw = prepared.last_result
+        self.note(trace, stt_candidate_reused=candidate is not None,
+                  stt_candidate_confident=raw[1] if raw is not None else None,
+                  stt_candidate_needs_corroboration=raw[2] if raw is not None else None)
+
+    @staticmethod
+    def complete_candidate(candidate):
+        if candidate is None:
+            return None
+        text, confident, _ = candidate
+        if text and text.casefold().strip(" .!?,") in QUIET_INCOMPLETE_WORDS:
+            return ""
+        return text if confident else None
+
+    def autonomous_long(self, wav, prepared, candidate, trace):
+        if prepared.job is None or prepared.isolated_tail_start is not None:
+            return None
+        if prepared.prepared_size <= FAST_SPEECH_SAMPLES * FRAME_BYTES:
+            return None
+        if candidate is None or not candidate[0]:
+            return candidate
+        if prepared.job.verification is not None:
+            verification, prepared.job.verification = prepared.job.verification, None
+            if prepared.prepared_size < prepared.size <= LONG_CANDIDATE_SAMPLES * FRAME_BYTES:
+                with wave.open(io.BytesIO(wav), "rb") as recording:
+                    full_pcm = recording.readframes(recording.getnframes())
+                checked = self.traced_local(trace, "autonomous_verify_full", verification, full_pcm)
+                prepared.full_result = checked
+                # Проверка уже выполнила полный усиленный и при необходимости исходный проход.
+                return checked if checked[0] == candidate[0] or not checked[1] else candidate
+            else:
+                checked = self.traced_local(trace, "autonomous_verify", verification)
+            if checked[1]:
+                return checked
+        if prepared.prepared_size != prepared.size and prepared.size <= LONG_CANDIDATE_SAMPLES * FRAME_BYTES:
+            checked = self.traced_local(trace, "autonomous_full", self.quiet_candidate, wav)
+            prepared.full_result = checked
+            if checked[0] == candidate[0] and checked[1]:
+                return checked
+        return candidate
+
+    def autonomous_extended(self, wav, prepared, trace):
+        if prepared.size > LONG_CANDIDATE_SAMPLES * FRAME_BYTES:
+            return None
+        for job in reversed(prepared.jobs):
+            if ((job.cancelled.is_set() or (job is prepared.job and prepared.isolated_tail_start is not None)) and
+                    FAST_SPEECH_SAMPLES * FRAME_BYTES < len(job.pcm) < prepared.size):
+                # Отменённый CTC уже владеет моделью. Его результат может пригодиться для полной сверки.
+                if not job.future.done():
+                    started = time.monotonic()
+                    job.result(True, PREPARE_WAIT_SECONDS)
+                    prepared.wait_ms += round((time.monotonic() - started) * 1000)
+                    if not job.future.done():
+                        raise RequestError(503, "stt_busy")
+                if job.verification is None:
+                    continue
+                with wave.open(io.BytesIO(wav), "rb") as recording:
+                    full_pcm = recording.readframes(recording.getnframes())
+                if full_pcm.startswith(job.pcm):
+                    return self.traced_local(trace, "autonomous_resumed", job.verification, full_pcm, resumed=True)
+        return None
+
+    def corroborate_long_independently(self, wav, prepared, trace):
+        candidate = prepared.full_result
+        if (self.independent_candidate is None or candidate is None or not candidate[0] or candidate[1] or
+                not FAST_SPEECH_SAMPLES * FRAME_BYTES < prepared.size <= LONG_CANDIDATE_SAMPLES * FRAME_BYTES or
+                sum(len(word) >= 3 for word in candidate[0].split()) < LONG_SENTENCE_WORDS):
+            return None
+        try:
+            text, confidence = self.traced_local(trace, "independent_verify", self.independent_candidate, wav)
+        except (OSError, RuntimeError, RequestError):
+            return None
+        if corroborates_independent_long(candidate[0], text, confidence):
+            return candidate[0]
+        return None
+
+    def race_exact_long(self, wav, prepared, trace):
+        """Второй локальный проход нужен лишь при ещё не завершившемся облаке."""
+        cloud = Future()
+
+        def request():
+            diagnostics = {}
+            try:
+                cloud.set_result((self.primary_result(wav, diagnostics), diagnostics))
+            except Exception as error:
+                cloud.set_exception(error)
+
+        Thread(target=request, daemon=True).start()
+        wait_futures((cloud, prepared.job.future), return_when=FIRST_COMPLETED)
+        if prepared.job.future.done():
+            prepared.finish(corroborate=True)
+        verification_job = None
+        if not cloud.done() and prepared.job.verification is not None and self.prepare_lock.acquire(timeout=.02):
+            verification, prepared.job.verification = prepared.job.verification, None
+            try:
+                verification_job = PreparationJob(prepared.job.pcm, lambda pcm, cancelled, remember:
+                                                  None if cancelled() else verification(), self.prepare_lock,
+                                                  purpose="verify")
+            except BaseException:
+                self.prepare_lock.release()
+                raise
+            prepared.jobs.append(verification_job)
+            wait_futures((cloud, verification_job.future), return_when=FIRST_COMPLETED)
+            if verification_job.future.done():
+                checked = verification_job.result(False)
+                if checked is not None and checked[1]:
+                    self.note(trace, stt_primary_status="local_won", stt_race="local")
+                    return None, checked
+        transcript, diagnostics = cloud.result()
+        self.note(trace, **diagnostics)
+        candidate = prepared.finish(wait=True, corroborate=True, timeout=PREPARE_WAIT_SECONDS)
+        if verification_job is not None:
+            if transcript and candidate is not None and candidate[0] and corroborates_quiet_speech(candidate[0], transcript):
+                verification_job.cancel()
+                self.note(trace, stt_race="cloud")
+            else:
+                checked = verification_job.result(True, PREPARE_WAIT_SECONDS)
+                if checked is not None and checked[1]:
+                    candidate = checked
+        return transcript, candidate
+
+    def recognize_prepared(self, wav, prepared, *, followup=False, quiet_wake=False, barge=False, trace=None):
+        if barge and self.local_barge:
+            try:
+                result = prepared.finish(wait=True, timeout=PREPARE_WAIT_SECONDS)
+                self.note_candidate(trace, prepared, result)
+                if result is None and prepared.pending():
+                    self.note(trace, stt_decision="busy")
+                    raise RequestError(503, "stt_busy")
+                self.note(trace, stt_decision="barge_prepared" if result is not None else "barge_full")
+                return result[0] if result is not None else self.traced_local(trace, "barge", self.reserve, wav, followup=True)
+            except (OSError, RuntimeError):
+                pass
+        ready = prepared.finish()
+        text = self.complete_candidate(ready)
+        if text is not None:
+            self.note_candidate(trace, prepared, ready)
+            self.note(trace, stt_decision="local_confident" if text else "local_empty")
+            return text
+
+        # Облако обрабатывает запись одновременно с незавершённым локальным проходом.
+        if (self.prepared_candidate is not None and prepared.job is not None and prepared.isolated_tail_start is None and
+                prepared.prepared_size == prepared.size and prepared.size > FAST_SPEECH_SAMPLES * FRAME_BYTES):
+            transcript, candidate = self.race_exact_long(wav,prepared,trace)
+        else:
+            transcript = self.primary_result(wav, trace)
+            candidate = prepared.finish(wait=True, corroborate=True, timeout=PREPARE_WAIT_SECONDS)
+        self.note_candidate(trace, prepared, candidate)
+        if candidate is None and prepared.pending():
+            self.note(trace, stt_decision="busy")
+            raise RequestError(503, "stt_busy")
+        text = self.complete_candidate(candidate)
+        if text is not None:
+            self.note(trace, stt_decision="local_confident" if text else "local_empty")
+            return text
+        if transcript is not None:
+            if transcript and self.check_quiet_speech and (quiet_wake or followup):
+                if transcript.casefold().strip(" .!?,") in QUIET_INCOMPLETE_WORDS:
+                    checked = self.autonomous_long(wav,prepared,candidate,trace)
+                    self.note(trace, stt_decision="local_confirmed" if checked is not None and checked[1] else "cloud_incomplete")
+                    return checked[0] if checked is not None and checked[1] else ""
+                if prepared.isolated_tail_start is not None and candidate is not None:
+                    if corroborates_isolated_tail(candidate[0], transcript):
+                        self.note(trace, stt_decision="cloud_isolated_tail")
+                        return transcript
+                    candidate = None
+                local = (candidate[0] if candidate is not None and candidate[0] is not None else
+                         self.traced_local(trace, "corroboration", self.reserve, wav, followup=True))
+                if not corroborates_quiet_speech(local, transcript):
+                    checked = self.autonomous_long(wav,prepared,candidate,trace)
+                    self.note(trace, stt_decision="local_confirmed" if checked is not None and checked[1] else "cloud_mismatch")
+                    return checked[0] if checked is not None and checked[1] else ""
+                self.note(trace, stt_decision="cloud_corroborated")
+            else:
+                if not transcript:
+                    checked = self.autonomous_long(wav,prepared,candidate,trace)
+                    if checked is not None and checked[1]:
+                        self.note(trace, stt_decision="local_confirmed")
+                        return checked[0]
+                self.note(trace, stt_decision="cloud_result" if transcript else "cloud_empty")
+            return transcript
+
+        # При недоступном облаке длинный предварительный текст получает полную локальную проверку.
+        if prepared.isolated_tail_start is not None:
+            candidate = self.autonomous_extended(wav, prepared, trace)
+            if candidate is None:
+                candidate = self.traced_local(trace, "autonomous_full", self.quiet_candidate, wav)
+            prepared.full_result = candidate
+        elif (self.prepared_candidate is not None and prepared.job is not None and
+                prepared.prepared_size > FAST_SPEECH_SAMPLES * FRAME_BYTES):
+            if candidate is None:
+                candidate = prepared.last_result
+            if candidate is None:
+                candidate = self.traced_local(trace, "autonomous_full", self.quiet_candidate, wav)
+                prepared.full_result = candidate
+            else:
+                if prepared.prepared_size == prepared.size:
+                    prepared.full_result = candidate
+                candidate = self.autonomous_long(wav,prepared,candidate,trace)
+        elif candidate is None and self.quiet_candidate is not None and (quiet_wake or followup):
+            candidate = self.autonomous_extended(wav, prepared, trace)
+            if candidate is None:
+                candidate = self.traced_local(trace, "autonomous", self.quiet_candidate, wav)
+            prepared.full_result = candidate
+        if candidate is not None and candidate[0] is not None:
+            if candidate[2] and (quiet_wake or followup):
+                verified = self.corroborate_long_independently(wav, prepared, trace)
+                if verified is not None:
+                    self.note(trace, stt_decision="local_independent")
+                    return verified
+            self.note(trace, stt_decision="local_uncertain" if candidate[2] else "local_result")
+            return "" if candidate[2] else candidate[0]
+        self.note(trace, stt_decision="local_reserve")
+        return (self.traced_local(trace, "reserve", self.reserve, wav, followup=True) if followup else
+                self.traced_local(trace, "reserve", self.reserve, wav))
+
+    def recognize(self, wav, *, followup=False, quiet_wake=False, barge=False, prepared=None, trace=None):
+        if isinstance(prepared, PreparedSpeech):
+            transcript = self.recognize_prepared(wav, prepared, followup=followup, quiet_wake=quiet_wake,
+                                                 barge=barge, trace=trace)
+            # Потоковый резервный проход тоже может принять скрип за отдельную частицу.
+            if (quiet_wake or followup) and transcript and transcript.casefold().strip(" .!?,") in QUIET_INCOMPLETE_WORDS:
+                self.note(trace, stt_decision="local_incomplete")
+                return ""
+            return transcript
         if barge and self.local_barge:
             try:
                 # На записи перебивания CTC сохраняет реплику без догадки по остатку ответа.
-                return self.reserve(wav, followup=True)
+                return prepared[0] if prepared is not None else self.local(self.reserve, wav, followup=True)
             except (OSError, RuntimeError):
                 pass
         candidate = None
+        needs_corroboration = False
         if self.quiet_candidate is not None and (quiet_wake or followup):
             try:
-                candidate, confident = self.quiet_candidate(wav)
+                candidate, confident, needs_corroboration = prepared if prepared is not None else self.local(self.quiet_candidate, wav)
                 # Частица или предлог в тихом окне не образуют самостоятельный запрос.
                 if candidate and candidate.casefold().strip(" .!?,") in QUIET_INCOMPLETE_WORDS:
                     return ""
@@ -99,34 +459,21 @@ class TranscriptionFallback:
                     return candidate
             except (OSError, RuntimeError):
                 pass
-        with self.lock:
-            use_primary = time.monotonic() >= self.retry_at
-        if use_primary:
-            try:
-                transcript = self.primary(wav)
-            except TranscriptionRateLimit as error:
-                with self.lock:
-                    self.retry_at = max(self.retry_at, error.retry_at)
-            except RequestError as error:
-                if error.status not in (502, 504) or str(error) != "stt_cloud_failed":
-                    raise
-            else:
-                if transcript and self.check_quiet_speech and (quiet_wake or followup):
-                    # В паузах диалога Whisper иногда достраивает бытовой шум до реплики.
-                    if transcript.casefold().strip(" .!?,") in QUIET_INCOMPLETE_WORDS:
-                        return ""
-                    local = candidate if candidate is not None else self.reserve(wav, followup=True)
-                    local = local.casefold().replace("ё", "е")
-                    words = set(re.findall(r"[а-яa-z0-9]{3,}", local))
-                    primary = transcript.casefold().replace("ё", "е")
-                    if not (local and (primary == local or words.intersection(re.findall(r"[а-яa-z0-9]{3,}", primary)))):
-                        return ""
-                return transcript
+        transcript = self.primary_result(wav)
+        if transcript is not None:
+            if transcript and self.check_quiet_speech and (quiet_wake or followup):
+                # В паузах диалога Whisper иногда достраивает бытовой шум до реплики.
+                if transcript.casefold().strip(" .!?,") in QUIET_INCOMPLETE_WORDS:
+                    return ""
+                local = candidate if candidate is not None else self.local(self.reserve, wav, followup=True)
+                if not corroborates_quiet_speech(local, transcript):
+                    return ""
+            return transcript
         if candidate is not None:
-            return candidate
+            return "" if needs_corroboration else candidate
         if followup or (barge and self.local_barge):
-            return self.reserve(wav, followup=True)
-        return self.reserve(wav)
+            return self.local(self.reserve, wav, followup=True)
+        return self.local(self.reserve, wav)
 
 
 def resample_pcm(pcm, limit):

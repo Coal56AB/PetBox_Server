@@ -17,9 +17,9 @@ SOURCE_NAMES = {
     "LOCAL": r"(?:локальн\w*|с карты)",
 }
 SOURCE_START = re.compile(
-    r"(?:да )?(?:можешь )?(?:пожалуйста )?"
-    r"(?:включи(?:ть)?|запусти(?:ть)?|поставь|проиграй|воспроизведи|давай послушаем|хочу послушать) "
-    r"(?:мне )?(.+?)(?: пожалуйста)?"
+    r"(?:да )?(?:можешь |не могла бы |не мог бы )?(?:пожалуйста )?"
+    r"(?:включи(?:ть)?|запусти(?:ть)?|вруби|врубить|поставь|проиграй|воспроизведи|давай включим|давай послушаем|хочу послушать) "
+    r"(?:мне )?(?:пожалуйста )?(.+?)(?: пожалуйста)?"
 )
 MUSIC_LIBRARY = "MUSIC_READ_LIBRARY"
 PLAYLIST_ID = "MUSIC_PLAY_PLAYLIST_ID"
@@ -86,14 +86,14 @@ POMODORO_INTENT = re.compile(r"\bпомодоро\b")
 SEEK_INTENT = re.compile(r"\b(?:перемота\w*|промота\w*)\b")
 BRIGHTNESS_INTENT = re.compile(r"\b(?:яркост\w*|ярче|поярче|тускл\w*|экран\w*|подсветк\w*)\b")
 DND_INTENT = re.compile(r"\b(?:не беспокоить|режим тишины)\b")
-REQUEST = re.compile(r"^(?:да )?(?:пожалуйста |можешь |не могла бы )?(?:включи(?:ть)?|поставь|поставить|"
+REQUEST = re.compile(r"^(?:да )?(?:пожалуйста |можешь |не могла бы |не мог бы )?(?:включи(?:ть)?|вруби|врубить|поставь|поставить|"
                      r"проиграй|запусти|сыграй|выбери|перемешай|повторяй|выключи|сними|"
                      r"останови|приостанови|продолжи|переключи|возобнови|сделай|прибавь|убавь|уменьши|"
                      r"увеличь|повысь|понизь|установи|выставь|сбрось|переведи|отключи|заведи|создай|добавь|"
                      r"напомни|разбуди|отложи|перемотай|промотай|начни|закончи|заверши|прослушай|прочитай|открой|запиши|ответь|повтори|"
                      r"отложи|отключи|запиши|закончи|прослушай|воспроизведи|прочитай|открой|ответь|повтори|"
                      r"перемотай|промотай|напомни|прерви|начни|"
-                     r"давай послушаем|хочу послушать)\b")
+                     r"давай включим|давай послушаем|хочу послушать)\b")
 UNSAFE_ACTION = re.compile(r'\b(?:не|нет|ни|нельзя|если|когда|пока|вместо|допустим|представь|цитирую)\b|[«»"“”]')
 PLAYER_STEPS = {
     "MUSIC_PLAY": "MUSIC PLAY", "MUSIC_PAUSE": "MUSIC PAUSE", "MUSIC_STOP": "MUSIC STOP",
@@ -166,6 +166,7 @@ SEEK_REQUEST = re.compile(r"(?:перемотай|промотай)(?: (?:муз
                           r"(?:(?P<before>вперед|назад) )?на (?P<amount>[а-яё0-9 ]+?) "
                           r"(?P<unit>секунд|минут)(?:у|ы)?"
                           r"(?: (?P<after>вперед|назад))?")
+COLLOQUIAL_PAUSE = re.compile(r"(?:(?:слышь|слушай|давай|пожалуйста),? )?музыку на паузу")
 FALLBACK_WORDS = re.compile(r"[а-яёa-z0-9]+")
 FALLBACK_NEGATION = {"не", "нет", "ни", "нельзя", "непрерывно"}
 FALLBACK_HINTS = {
@@ -293,13 +294,20 @@ def music_lookup_query(text):
     return MusicQuery(target, kind) if len(target) <= 120 else None
 
 
+def volume_value(number, percent):
+    value = small_number(number)
+    if value is not None and 0 <= value <= 10 and not percent:
+        return value * 10
+    return value
+
+
 def music_setting(clause):
     for stem, command in (("громкост", "VOLUME"), ("яркост", "BRIGHTNESS")):
         value = re.fullmatch(rf"(?:(?:выставь|поставь|установи|сделай|измени) )?"
                              rf"(?:с )?{stem}(?:ь|и|ью) (?:(?:сделай|поставь|установи) )?"
-                             rf"(?:(?:на|до) )?([а-я0-9 ]+?)(?: процент\w*| ?%)?", clause)
+                             rf"(?:(?:на|до) )?([а-я0-9 ]+?)( процент\w*| ?%)?", clause)
         if value:
-            index = small_number(value[1])
+            index = volume_value(value[1], value[2]) if command == "VOLUME" else small_number(value[1])
             if index is not None and 0 <= index <= 100:
                 return f"{command} SET {index}"
             return None
@@ -335,7 +343,9 @@ def is_music_request(text, background):
 
 
 def allows_action(text):
-    return bool(REQUEST.match(text) and not UNSAFE_ACTION.search(DND_INTENT.sub("", text)))
+    # Вежливый оборот просьбы не считается отрицанием действия.
+    positive = re.sub(r"^(?:да )?не мог(?:ла)? бы ", "", text)
+    return bool(REQUEST.match(text) and not UNSAFE_ACTION.search(DND_INTENT.sub("", positive)))
 
 
 def is_action_request(text, background):
@@ -385,6 +395,7 @@ def model_instructions(background, *, music_planner=False):
         "В query скопируй точное название из реплики без слов команды, index равен 0. "
         "Громкость, яркость, повтор или перемешивание передай отдельными явно запрошенными действиями. "
         "VOLUME_SET задаёт громкость в index от 0 до 100 процентов. "
+        "Шкала колонки от 0 до 10: число без слова процент от 0 до 10 умножь на 10. "
         "VOLUME_UP и VOLUME_DOWN меняют громкость на один шаг."
         " SEEK_FORWARD перематывает музыку вперёд и SEEK_BACKWARD назад, index от 1 до 300 секунд."
         f"{foreground} Во всех шагах без заданного аргумента index равен 0. "
@@ -629,6 +640,11 @@ def normalize_device_text(text):
     return re.sub(r"\b(утра|дня|вечера|ночи)(сегодня|завтра)\b", r"\1 \2", text)
 
 
+def colloquial_music_pause(text):
+    # Эллиптическая команда принимается целиком, без поиска совпадения внутри реплики.
+    return "пауза музыки" if COLLOQUIAL_PAUSE.fullmatch(normalize_device_text(text)) else None
+
+
 def calendar_command(text):
     request = CALENDAR_REQUEST.fullmatch(text)
     if request:
@@ -647,8 +663,9 @@ def calendar_command(text):
 
 
 def volume_command(text):
-    match = re.fullmatch(r"(?:поставь |установи )?громкость (?:на )?([0-9а-я ]+?)(?: процент(?:а|ов)?)?", text)
-    volume = small_number(match[1]) if match else None
+    match = re.fullmatch(r"(?:(?:поставь|установи|выставь|сделай|измени) )?громкость "
+                         r"(?:(?:на|до) )?([0-9а-я ]+?)( процент(?:а|ов)?| ?%)?", text)
+    volume = volume_value(match[1], match[2]) if match else None
     return f"VOLUME SET {volume}" if volume is not None and 0 <= volume <= 100 else None
 
 

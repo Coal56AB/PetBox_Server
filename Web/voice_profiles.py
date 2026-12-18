@@ -16,7 +16,8 @@ from services import read_json, voice_configuration, local_request, ServiceError
 BACKENDS = {"stt_backend": {"groq", "cloud", "gigaam", "vosk"},
             "llm_backend": {"pool", "local", "openai"},
             "tts_backend": {"piper", "openai", "command"},
-            "cloud_stt_fallback": {"vosk", "gigaam", None}}
+            "cloud_stt_fallback": {"vosk", "gigaam", None},
+            "cloud_stt_corroboration": {"vosk", None}}
 
 
 def apply_preset(source, changes):
@@ -41,6 +42,8 @@ def apply_preset(source, changes):
             config["llm"] = [providers[item] for item in value]
         else:
             raise ValueError("Недопустимый параметр профиля")
+    if config.get("stt_backend") != "groq" or config.get("cloud_stt_fallback") != "gigaam":
+        config.pop("cloud_stt_corroboration", None)
     return config
 
 

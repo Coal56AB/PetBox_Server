@@ -57,7 +57,8 @@ def voice_configuration(path):
     tts = source.get("tts_backend", "command")
     piper = source.get("piper", {})
     result = {
-        "stt": {"backend": stt, "fallback": source.get("cloud_stt_fallback")},
+        "stt": {"backend": stt, "fallback": source.get("cloud_stt_fallback"),
+                "corroboration": source.get("cloud_stt_corroboration")},
         "llm": {"backend": llm, "providers": []},
         "tts": {"backend": tts},
     }

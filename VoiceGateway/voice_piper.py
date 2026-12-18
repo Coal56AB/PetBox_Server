@@ -82,6 +82,25 @@ class PiperSynthesizer:
             target.writeframes(data)
         return output.getvalue()
 
+    def stream_pcm(self, text, gender="female"):
+        voice, synthesis = self.voices[gender]
+        rate = voice.config.sample_rate
+        total = 0
+        # Один фонемизатор обслуживает оба голоса. Пауза между предложениями сохраняется.
+        with self.lock:
+            for chunk in voice.synthesize(text, syn_config=synthesis):
+                if (chunk.sample_rate, chunk.sample_width, chunk.sample_channels) != (rate, 2, 1):
+                    raise ValueError("Piper вернул неподдерживаемый формат")
+                data = resample(chunk.audio_int16_bytes, rate, self.np)
+                if not data or len(data) % 2:
+                    raise ValueError("Piper вернул пустой звук")
+                if total:
+                    data = bytes(2 * (RATE * 13 // 100)) + data
+                total += len(data)
+                if total > RATE * 2 * MAX_SECONDS:
+                    raise ValueError("Ответ Piper длиннее 60 секунд")
+                yield data
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

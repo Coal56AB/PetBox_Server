@@ -25,6 +25,7 @@ MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:-]{0,127}")
 PROVIDER_ID = re.compile(r"[a-z][a-z0-9_-]{0,39}")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,79}")
 RESPONSE_BYTES = 16_384
+STREAM_RESPONSE_BYTES = 128 * 1024
 RATE_HEADERS = ("limit-requests", "remaining-requests", "limit-tokens", "remaining-tokens")
 ENTRY_FIELDS = {"provider", "url", "model", "key_env", "free", "timeout", "reasoning_effort", "ca_file"}
 GIGACHAT_URL = "https://api.giga.chat/v1/chat/completions"
@@ -152,7 +153,7 @@ class Endpoint:
 
     def payload(self, prompt):
         fields = {key: prompt[key] for key in ("messages", "temperature") if key in prompt}
-        fields.update(model=self.model, stream=False)
+        fields.update(model=self.model, stream=prompt.get("stream") is True)
         token_key = "max_completion_tokens" if self.provider in ("groq", "openai") else "max_tokens"
         fields[token_key] = prompt["max_tokens"]
         if self.reasoning_effort is not None:
@@ -204,7 +205,67 @@ def response_bytes(response, sock, deadline):
     raise ValueError("response_limit")
 
 
-def request(endpoint, prompt, deadline, attempt):
+def streamed_completion(response, sock, deadline, stream):
+    """Обычный Chat Completions SSE, только текстовая часть delta."""
+    total = text_bytes = 0
+    lines, parts = [], []
+    model = None
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        sock.settimeout(remaining)
+        line = response.readline(RESPONSE_BYTES + 1)
+        total += len(line)
+        if len(line) > RESPONSE_BYTES or total > STREAM_RESPONSE_BYTES:
+            raise ValueError("stream_limit")
+        if line.startswith(b"data:"):
+            lines.append(line[5:].strip())
+            continue
+        if line.strip() or not lines:
+            if not line:
+                raise ValueError("stream_incomplete")
+            continue
+        event = b"\n".join(lines)
+        lines.clear()
+        if event == b"[DONE]":
+            break
+        value = json.loads(event)
+        if not isinstance(value, dict) or value.get("error"):
+            raise ValueError("stream_event")
+        if isinstance(value.get("model"), str):
+            model = value["model"]
+        choices = value["choices"]
+        if not isinstance(choices, list):
+            raise ValueError("stream_choices")
+        if not choices:  # Служебное событие со счётчиками использования.
+            continue
+        choice = choices[0]
+        if not isinstance(choice, dict) or not isinstance(choice.get("delta", {}), dict):
+            raise ValueError("stream_choice")
+        content = choice.get("delta", {}).get("content")
+        if content is not None:
+            if not isinstance(content, str):
+                raise ValueError("stream_content")
+            text_bytes += len(content.encode("utf-8"))
+            if text_bytes > RESPONSE_BYTES:
+                raise ValueError("response_limit")
+            parts.append(content)
+            started = time.monotonic()
+            stream.feed(content, final=choice.get("finish_reason") in ("stop", "length"))
+            # Озвучка и отправка уже принятой фразы не расходуют лимит ожидания API.
+            deadline += time.monotonic() - started
+        if choice.get("finish_reason") in ("stop", "length"):
+            break
+        if choice.get("finish_reason") is not None:
+            raise ValueError("stream_finish")
+    answer = "".join(parts)
+    if not answer.strip():
+        raise ValueError("empty_completion")
+    return json.dumps({"model": model, "choices": [{"message": {"content": answer}}]}, ensure_ascii=False).encode()
+
+
+def request(endpoint, prompt, deadline, attempt, stream=None):
     now = time.monotonic()
     deadline = min(deadline, now + endpoint.timeout)
     if now >= deadline:
@@ -223,7 +284,7 @@ def request(endpoint, prompt, deadline, attempt):
             raise TimeoutError
         connection = (CloudConnection(endpoint.address, timeout=timeout, context=auth.context)
                       if auth else CloudConnection(endpoint.address, timeout=timeout))
-        connection.request("POST", endpoint.path, endpoint.payload(prompt), {
+        connection.request("POST", endpoint.path, endpoint.payload(dict(prompt, stream=True) if stream else prompt), {
             "Authorization": "Bearer " + token, "Content-Type": "application/json",
         })
         sock = connection.sock
@@ -237,9 +298,9 @@ def request(endpoint, prompt, deadline, attempt):
             if limits:
                 attempt["limits"] = limits
             if response.status != 200:
-                if response.status == 400:
+                if response.status == 400 or (stream and response.status in (405, 415, 422, 501)):
                     # Отказ для одного запроса не отключает поставщика для остальных реплик.
-                    attempt["reason"] = "http_rejected"
+                    attempt["reason"] = "stream_rejected" if stream else "http_rejected"
                     return None, 0
                 if auth and response.status == 401:
                     auth.invalidate(token)
@@ -250,7 +311,11 @@ def request(endpoint, prompt, deadline, attempt):
                     "temporary_http" if temporary else "http_rejected")
                 wait = 30 if response.status == 429 else 10 if temporary else 300
                 return None, retry_after(response.getheader("Retry-After"), wait)
-            data = response_bytes(response, sock, deadline)
+            if stream and response.getheader("Content-Type", "").split(";", 1)[0].strip().lower() == "text/event-stream":
+                attempt["streamed"] = True
+                data = streamed_completion(response, sock, deadline, stream)
+            else:
+                data = response_bytes(response, sock, deadline)
         result = json.loads(data)
         answer = result["choices"][0]["message"]["content"]
         if not isinstance(answer, str):
@@ -304,6 +369,12 @@ class LlmPool:
         self.label = " / ".join(dict.fromkeys(endpoint.provider for endpoint in self.endpoints))
 
     def chat(self, prompt, trace=None, *, deadline=None):
+        return self._chat(prompt, trace, deadline, None)
+
+    def chat_stream(self, prompt, trace, stream, *, deadline=None):
+        return self._chat(prompt, trace, deadline, stream)
+
+    def _chat(self, prompt, trace, deadline, stream):
         pool_deadline = time.monotonic() + self.timeout
         deadline = min(deadline, pool_deadline) if deadline is not None else pool_deadline
         attempts = []
@@ -325,7 +396,24 @@ class LlmPool:
                 continue
             endpoint.requests += 1
             attempt["requests"] = endpoint.requests
-            data, wait = request(endpoint, prompt, deadline, attempt)
+            if stream is None:
+                data, wait = request(endpoint, prompt, deadline, attempt)
+            else:
+                stream.reset()
+                data, wait = request(endpoint, prompt, deadline, attempt, stream)
+                if data is None and stream.started:
+                    if wait:
+                        endpoint.retry_at = time.monotonic() + wait
+                        attempt["retry_after_s"] = wait
+                    raise RequestError(502, "llm_stream_interrupted")
+                if data is None and attempt["reason"] in ("stream_rejected", "invalid_response") and time.monotonic() < deadline:
+                    # Совместимый API может поддерживать только обычный ответ.
+                    stream.reset()
+                    endpoint.requests += 1
+                    attempt = {"provider": endpoint.provider, "model": endpoint.model, "requests": endpoint.requests,
+                               "stream_fallback": True}
+                    attempts.append(attempt)
+                    data, wait = request(endpoint, prompt, deadline, attempt)
             if data is not None:
                 if trace is not None:
                     trace.update(llm_provider=endpoint.provider, llm_model=attempt["model"])

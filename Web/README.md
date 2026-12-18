@@ -75,12 +75,14 @@ Nginx передаёт /, /settings и /web/* новому приложению 
         "default": {"changes": {
           "stt_backend": "groq",
           "cloud_stt_fallback": "gigaam",
+          "cloud_stt_corroboration": "vosk",
           "cloud_stt_streaming": true,
           "gigaam_threads": 2
         }},
         "local": {"changes": {
           "stt_backend": "gigaam",
           "cloud_stt_fallback": null,
+          "cloud_stt_corroboration": null,
           "cloud_stt_streaming": false,
           "gigaam_threads": 2
         }}
@@ -95,12 +97,14 @@ Nginx передаёт /, /settings и /web/* новому приложению 
         "default": {"changes": {
           "stt_backend": "groq",
           "cloud_stt_fallback": "gigaam",
+          "cloud_stt_corroboration": "vosk",
           "cloud_stt_streaming": true,
           "gigaam_threads": 1
         }},
         "local": {"changes": {
           "stt_backend": "gigaam",
           "cloud_stt_fallback": null,
+          "cloud_stt_corroboration": null,
           "cloud_stt_streaming": false,
           "gigaam_threads": 2
         }}
@@ -110,7 +114,7 @@ Nginx передаёт /, /settings и /web/* новому приложению 
 }
 ```
 
-Убедитесь, что оба профиля имеют действующие пути моделей GigaAM и данные доступа Groq. Список llm_order может менять порядок уже настроенных поставщиков в пуле, в формате provider/model. piper_rate меняет темп в пределах 0,75–1,5. Допустимые значения backend определены в voice_profiles.py. Параметры, модели и пути, нужные конкретному варианту, должны быть настроены заранее в штатной конфигурации. Удаление fallback при переходе на локальный ASR обязательно.
+Убедитесь, что оба профиля имеют действующие пути моделей GigaAM, Vosk и данные доступа Groq. Для cloud_stt_corroboration=vosk в штатной голосовой конфигурации задаётся vosk_model, например /srv/petbox/models/vosk-model-small-ru-0.22. Список llm_order может менять порядок уже настроенных поставщиков в пуле, в формате provider/model. piper_rate меняет темп в пределах 0,75–1,5. Допустимые значения backend определены в voice_profiles.py. Параметры, модели и пути, нужные конкретному варианту, должны быть настроены заранее в штатной конфигурации. При переходе на локальный ASR поля fallback и corroboration удаляются.
 
 Создайте каталог /var/lib/petbox-web с владельцем root и правами 0755, затем выполните:
 

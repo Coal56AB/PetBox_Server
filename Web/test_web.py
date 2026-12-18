@@ -220,6 +220,18 @@ class WebTest(unittest.TestCase):
 
 
 class PresetTest(unittest.TestCase):
+    def test_vosk_corroboration_removed_for_local_and_restored_for_groq(self):
+        source = {"stt_backend":"groq","cloud_stt_fallback":"gigaam","cloud_stt_corroboration":"vosk",
+                  "vosk_model":"/srv/petbox/models/vosk-model-small-ru-0.22"}
+        local = apply_preset(source,{"stt_backend":"gigaam","cloud_stt_fallback":None})
+        self.assertNotIn("cloud_stt_corroboration",local)
+        self.assertEqual(local["vosk_model"],source["vosk_model"])
+        restored = apply_preset(local,{"stt_backend":"groq","cloud_stt_fallback":"gigaam",
+                                       "cloud_stt_corroboration":"vosk"})
+        self.assertEqual(restored,source)
+        with self.assertRaises(ValueError):
+            apply_preset(source,{"cloud_stt_corroboration":"unknown"})
+
     def test_only_allowed_fields(self):
         source={"stt_backend":"groq","piper":{"rate":1},"llm":[{"provider":"groq","model":"a"},{"provider":"openrouter","model":"b"}]}
         result=apply_preset(source,{"stt_backend":"gigaam","piper_rate":1.1,"llm_order":["openrouter/b","groq/a"]})

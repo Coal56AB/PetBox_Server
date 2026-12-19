@@ -787,6 +787,15 @@ def gigaam_candidate(gigaam, wav, *, prepared=False, cancelled=None, remember=No
         return gigaam.recognize_candidate(pcm)
 
 
+def dialogue_end(transcript):
+    text = normalize_device_text(transcript)
+    text = " ".join(text.replace(",", " ").split())
+    return bool(re.fullmatch(
+        r"(?:пока|пока пока|до свидания|до встречи|прощай|(?:все|ну все|спасибо) (?:пока|до свидания|до встречи)|"
+        r"(?:(?:пожалуйста|все) )?(?:(?:заверши|завершай|закончи|заканчивай|закрой|прекрати)|"
+        r"(?:можешь|можно) (?:завершить|закончить|закрыть|прекратить)) (?:диалог|разговор)(?: пожалуйста)?)", text))
+
+
 def corroborates_petbox_wake(transcript):
     words = normalize_device_text(transcript).split()
     return 1 <= len(words) <= 2 and all(
@@ -1050,7 +1059,7 @@ def generate_answer(endpoint, model, text, *args, reserve=None, **options):
 
 def model_answer(endpoint, model, text, history=(), trace=None, facts=None, catalog=None, *, cloud=None, llm=None,
                     name="esp", gender="female", plan=False, background=False, music_spelling=None, read_library=False,
-                    music_planner=False, deadline=None, stream=None):
+                    music_planner=False, deadline=None, stream=None, action_confirmation=False):
     plan = plan or catalog is not None
     self_gender = "мужском" if gender == "male" else "женском"
     instructions = (
@@ -1152,6 +1161,16 @@ def model_answer(endpoint, model, text, history=(), trace=None, facts=None, cata
             {"role": "assistant", "content": previous_answer},
         ))
     messages.append({"role": "user", "content": text})
+    if action_confirmation:
+        messages = [
+            {"role": "system", "content": "Ты голосовой питомец PetBox. Действие уже проверено, скоро будет выполнено. "
+             "Скажи по-русски одну короткую естественную фразу от первого лица (до 10 слов). "
+             "Подтверждай только переданное действие, без новых действий и без утверждения об успешном выполнении. "
+             "Громкость VOLUME SET задана в процентах, называй уровень из десяти (50 означает пять, 100 — десять). "
+             "DIALOGUE END означает прощание: попрощайся дружелюбно. Для остальных действий говори в будущем "
+             "или настоящем времени. Не произноси протокол и не выводи JSON."},
+            {"role": "user", "content": text},
+        ]
     if trace is not None:
         trace["prompt"] = messages
     prompt = {
@@ -1162,6 +1181,8 @@ def model_answer(endpoint, model, text, history=(), trace=None, facts=None, cata
         "stream": False,
         "chat_template_kwargs": {"enable_thinking": False},
     }
+    if action_confirmation:
+        prompt["max_tokens"] = 40
     if plan:
         prompt["response_format"] = model_format(background, read_library, music_planner)
         prompt["temperature"] = 0
@@ -1670,6 +1691,46 @@ class SpeechHandler(BaseHTTPRequestHandler):
         headers = self.reply_headers(media, kind, caption, conversation)
         self.send_payload(200, payload, media, headers)
 
+    def reply_action(self, command, kind, conversation=None):
+        wire = command.encode("utf-8")
+        token = self.state_conversation or conversation
+        if token is not None:
+            self.server.conversations.pcm_replies.pop(token, None)
+        supported = (self.headers.get_all("X-PetBox-Reply") == ["pcm16"] and
+                     self.headers.get_all("X-PetBox-Action-Reply") == ["pcm16"] and
+                     self.headers.get_all(VOICE_MODE_HEADER) != ["music"] and len(wire) <= ANSWER_MAX_BYTES)
+        piper = getattr(self.server, "piper", None)
+        if supported and piper is not None:
+            action = redact_music_command(command)
+            gender = "male" if single_header(self.headers, GENDER_HEADER) == "male" else "female"
+            fallback = (("До встречи!", "Пока! Обращайся ещё.", "Хорошего дня!") if command == "DIALOGUE END" else
+                        ("Хорошо, выполняю.", "Сейчас сделаю.", "Договорились, выполняю."))
+            spoken = secrets.choice(fallback)
+            try:
+                candidate = generate_answer(self.server.llama_endpoint, self.server.llama_model, action,
+                    llm=getattr(self.server, "llm", None),
+                    cloud=getattr(self.server, "cloud_llm", getattr(self.server, "cloud", None)),
+                    gender=gender, deadline=time.monotonic() + 1.5, action_confirmation=True)
+                if isinstance(candidate, str) and 1 <= len(candidate.split()) <= 10 and len(candidate) <= 120:
+                    spoken = candidate
+            except (RequestError, OSError, RuntimeError, TypeError, ValueError):
+                pass
+            try:
+                audio = self.timed("synthesis", piper.synthesize, spoken, gender)
+                with wave.open(io.BytesIO(audio), "rb") as sound:
+                    frames = sound.getnframes()
+                    if (sound.getnchannels(), sound.getsampwidth(), sound.getframerate()) != (1, 2, WAV_RATE) or not 0 < frames <= WAV_RATE * 6:
+                        raise ValueError("invalid_action_audio")
+                    pcm = sound.readframes(frames)
+                    if len(pcm) != frames * 2:
+                        raise ValueError("incomplete_action_audio")
+                self.trace_update(output="pcm16", spoken_answer=spoken)
+                self.reply(pcm, REPLY_PCM_MEDIA, kind, b"ACTION " + wire, **({"conversation": conversation} if conversation else {}))
+                return
+            except (RequestError, OSError, RuntimeError, TypeError, ValueError, wave.Error, EOFError):
+                pass
+        self.reply(wire, "text/plain; charset=utf-8", kind, **({"conversation": conversation} if conversation else {}))
+
     def reply_piper_stream(self, piper, spoken, gender, kind, caption, token):
         if token is not None:
             self.server.conversations.pcm_replies.pop(token, None)
@@ -1868,6 +1929,11 @@ class SpeechHandler(BaseHTTPRequestHandler):
                 catalog = dict(catalog, position_s=min(played, duration) if duration else played,
                                duration_s=duration, music_revision=revision, find_vk=bool(lookup and catalog.get("find")))
         conversation = self.state_conversation or requested[0]
+        # Прощание завершает текущий разговор без обращения к модели и записи в память.
+        if not music and dialogue_end(transcript):
+            self.trace_update(route="command", answer="DIALOGUE END", output="command")
+            self.reply_action("DIALOGUE END", "message" if kind == "auto" else kind)
+            return
         # Нераспознанный шум возвращает остаток, пока воспроизведение продвигается.
         if not music and not transcript and entries == ["barge"] and kind == "auto" and (
                 played_frames and pcm_reply and conversation not in (None, "new")):
@@ -1951,7 +2017,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
             command = direct_command(transcript, catalog, allow_title=lookup_query is None and compound_lookup is None)
         if command:
             self.trace_update(route="command", answer=command, output="command")
-            self.reply(command.encode("ascii"), "text/plain; charset=utf-8", "message" if kind == "auto" else kind)
+            self.reply_action(command, "message" if kind == "auto" else kind)
             return
         missing_track = (not music_planner and catalog is not None and catalog.get("source", "LOCAL") == "LOCAL" and
                          track_number(transcript, len(catalog["tracks"])) is not None)
@@ -2022,7 +2088,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
             command = "пауза музыки"
         if command is not None:
             self.trace_update(route="command", answer=command, output="command")
-            self.reply(command.encode("utf-8"), "text/plain; charset=utf-8", kind)
+            self.reply_action(command, kind)
             return
         token, history = None, ()
         music_answer = None
@@ -2332,7 +2398,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
                     command = None
                 if command:
                     self.trace_update(route="command", answer=redact_music_command(command), output="command")
-                    self.reply(command.encode("ascii"), "text/plain; charset=utf-8", kind)
+                    self.reply_action(command, kind)
                     return
                 if proposal and token is not None:
                     suggestion, queued = proposal
@@ -2430,8 +2496,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
                 note += f" Выбранная музыка: {selection}."
             self.server.conversations.remember(token, history, transcript, note)
         self.trace_update(route="music_fallback" if fallback else "command", answer=recorded, output="command")
-        self.reply(command.encode("utf-8"),
-                   "text/plain; charset=utf-8", kind, conversation=token)
+        self.reply_action(command, kind, token)
 
     def do_POST(self):
         expected = getattr(self.server, "device_auth", None)

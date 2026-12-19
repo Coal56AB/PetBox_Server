@@ -138,7 +138,7 @@ function renderOverview(d) {
   const face=el("div","hero-display");face.setAttribute("aria-hidden","true");face.append(el("span","pet-icon"));
   hero.append(title,face);grid.append(hero);
   const c=card("Основные настройки"),m=el("div","metrics"),v=d.values;
-  if(v) m.append(metric("Громкость",v.volume?Math.max(1,Math.round(v.volume/10))+" / 10":"0 / 10"),metric("Яркость",v.brightness+"%"),metric("Чувствительность",v.sensitivity+"%"));
+  if(v) m.append(metric("Громкость",volumeLevel(v.volume)+" / 10"),metric("Яркость",v.brightness+"%"),metric("Чувствительность",v.sensitivity+"%"));
   else m.append(el("p","muted","Колонка ещё не передала настройки."));
   c.append(m,button("Открыть настройки","secondary",()=>{state.tab="settings";render();}));grid.append(c);
   const connection=card("Удалённый доступ");
@@ -171,8 +171,9 @@ function settingRow(label,description,input,save) {
   const r=el("div","row setting-row"),caption=el("div","row-label",label),controls=el("div","setting-controls");
   if(description) caption.append(el("small","",description)); controls.append(input,save);r.append(caption,controls);return r;
 }
+function volumeLevel(percent) { return percent?Math.max(1,Math.round(percent/10)):0; }
 function rangeSetting(d,key,label,description,min,max,step=1,scale=1,suffix="%") {
-  const i=el("input","setting-range"+(key==="sleep"?" sleep-range":""));i.type="range";i.min=min;i.max=max;i.step=step;i.value=key==="volume"&&d.values[key]?Math.max(1,Math.round(d.values[key]/scale)):Math.round(d.values[key]/scale);
+  const i=el("input","setting-range"+(key==="sleep"?" sleep-range":""));i.type="range";i.min=min;i.max=max;i.step=step;i.value=key==="volume"?volumeLevel(d.values[key]):Math.round(d.values[key]/scale);
   i.setAttribute("aria-label",label);i.disabled=!!d.pending;
   const caption=()=>key==="sleep"&&Number(i.value)===0?"Никогда":i.value+suffix;
   const output=el("span","range-value"+(key==="sleep"?" sleep-value":""),caption());i.addEventListener("input",()=>output.textContent=caption());
@@ -221,8 +222,8 @@ function renderAlarm(d,key,index) {
   const alarm=d.values[key],box=el("div","log-item");
   box.append(el("h3","","Будильник "+index));
   const grid=el("div","alarm-grid"),[time,timeInput]=field("Время","time",String(alarm.hour).padStart(2,"0")+":"+String(alarm.minute).padStart(2,"0")),
-    [volume,volInput]=field("Громкость, %","number",alarm.volume);
-  volInput.min=0;volInput.max=100;grid.append(time,volume);
+    [volume,volInput]=field("Громкость (0–10)","number",volumeLevel(alarm.volume));
+  volInput.min=0;volInput.max=10;volInput.step=1;grid.append(time,volume);
   const days=el("div","alarm-days"),dayInputs=[];
   for(const [name,bit] of [["Пн",1],["Вт",2],["Ср",3],["Чт",4],["Пт",5],["Сб",6],["Вс",0]]) {
     const label=el("label"),input=el("input");input.type="checkbox";input.checked=!!(alarm.days&(1<<bit));label.append(input,document.createTextNode(name));days.append(label);dayInputs.push([input,bit]);
@@ -234,7 +235,8 @@ function renderAlarm(d,key,index) {
   const save=button("Сохранить будильник","primary",()=>{
     if(!timeInput.value||!volInput.value||!volInput.checkValidity()) return;
     const [hour,minute]=timeInput.value.split(":").map(Number);
-    changeSetting(key,{hour,minute,days:dayMask(),volume:Number(volInput.value),enabled:check.checked?1:0},save);
+    const level=Number(volInput.value),volume=level===volumeLevel(alarm.volume)?alarm.volume:level*10;
+    changeSetting(key,{hour,minute,days:dayMask(),volume,enabled:check.checked?1:0},save);
   });
   box.append(grid,days,once,save);if(d.pending) for(const node of box.querySelectorAll("input,button"))node.disabled=true;return box;
 }

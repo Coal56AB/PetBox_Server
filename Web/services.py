@@ -77,6 +77,8 @@ def voice_configuration(path):
     if tts == "piper":
         result["tts"].update({key: Path(piper[key]).name for key in ("female", "male") if key in piper})
         result["tts"]["rate"] = piper.get("rate", 1)
+        if (source.get("silero") or {}).get("male"):
+            result["tts"].update(backend="piper/silero", male="Silero Eugene")
     return result
 
 

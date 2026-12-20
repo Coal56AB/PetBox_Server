@@ -37,6 +37,7 @@ from voice_cloud import CloudVoice, GroqTranscription, ResponseSocket, Transcrip
 from voice_llm import LlmPool
 from voice_monitor import VoiceMonitor, start_monitor
 from voice_piper import PiperSynthesizer
+from voice_silero import GenderSynthesizer, SileroSynthesizer
 from voice_music import (CONTEXT_BYTES, CONTEXT_HEADER, FALLBACK_HINTS, MUSIC_LIBRARY, VK_PLAYLIST_PATTERN, MusicQuery,
                          VoiceDecision, allows_action, apply_music_accounts, command_from_model, compound_music_request,
                          colloquial_music_pause, corroborates_command, direct_command, direct_device_command, fallback_words, is_action_request,
@@ -2735,13 +2736,21 @@ def main(path):
         settings = config.get("piper")
         if not isinstance(settings, dict):
             raise ValueError("Для tts_backend=piper требуется объект piper")
+        silero = config.get("silero")
+        if silero is not None and (not isinstance(silero, dict) or
+                not isinstance(silero.get("male"), str) or not silero["male"]):
+            raise ValueError("В silero.male требуется путь к модели Silero")
         models = {}
-        for gender in ("female", "male"):
+        for gender in (("female",) if silero is not None else ("female", "male")):
             model_path = settings.get(gender)
             if not isinstance(model_path, str) or not model_path:
                 raise ValueError(f"В piper.{gender} требуется путь к модели ONNX")
             models[gender] = path.parent / model_path
         piper = PiperSynthesizer(models, threads=settings.get("threads", 1), rate=settings.get("rate", 1.0))
+        if silero is not None:
+            male = SileroSynthesizer(path.parent / silero["male"], threads=silero.get("threads", 1),
+                                     rate=silero.get("rate", 1.0))
+            piper = GenderSynthesizer(piper, male)
     with VoiceServer((str(host), int(listen.get("port", 9443))), SpeechHandler) as server:
         server.tls = context
         server.device_auth = device_auth

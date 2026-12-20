@@ -1,16 +1,22 @@
 """Проверки общего браузерного API, ролей и существующего обмена настройками."""
 import http.client
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
+import struct
 import tempfile
 from threading import Thread
 import time
 import unittest
+import zlib
 from unittest.mock import patch
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from main import Handler, Limits, BoundedHttpServer
+from remote_settings import Handler as DeviceHandler, Accounts, SettingsStore
+from remote_firmware import SECTOR, SIGNATURE_BLOCK
 from services import Services
 from store import PortalStore
 from voice_profiles import apply_preset
@@ -27,6 +33,24 @@ VALUES = {"brightness": 70, "volume": 50, "sensitivity": 75, "sleep": 10,
           "sounds": 1, "dnd": 0, "temperament": 1, "pet_name": "Луна"}
 
 
+def firmware_fixture(variant=b"petbox", version=b"0.1.1"):
+    """Минимальный заголовок и блок целостности; подпись проверяет ESP-IDF на устройстве."""
+    app = bytearray(SECTOR)
+    app[0] = 0xe9
+    app[12:14] = b"\x09\x00"
+    app[32:36] = b"\x32\x54\xcd\xab"
+    app[48:48 + len(version)] = version
+    app[80:80 + len(variant)] = variant
+    app[112:120] = b"12:34:56"
+    app[128:139] = b"Dec 20 2026"
+    app[176:180] = b"\x12\x34\x56\x78"
+    signature = bytearray(SIGNATURE_BLOCK)
+    signature[:2] = b"\xe7\x02"
+    signature[4:36] = hashlib.sha256(app).digest()
+    struct.pack_into("<I", signature, 1196, zlib.crc32(signature[:1196]))
+    return bytes(app + signature + b"\xff" * (SECTOR - SIGNATURE_BLOCK))
+
+
 class Browser:
     def __init__(self, port):
         self.port = port
@@ -39,10 +63,12 @@ class Browser:
         if self.cookie:
             headers["Cookie"] = self.cookie
         if body is not None:
-            headers.update({"Origin": origin, "X-PetBox-Request": "1", "Content-Type": "application/json"})
+            kind = "application/octet-stream" if isinstance(body, bytes) else "application/json"
+            headers.update({"Origin": origin, "X-PetBox-Request": "1", "Content-Type": kind})
             if csrf and self.csrf:
                 headers["X-CSRF-Token"] = self.csrf
-            body = json.dumps(body).encode()
+            if not isinstance(body, bytes):
+                body = json.dumps(body).encode()
         try:
             connection.request("POST" if body is not None else "GET", "/web/api" + endpoint, body, headers)
             response = connection.getresponse()
@@ -176,6 +202,114 @@ class WebTest(unittest.TestCase):
             thread.join()
             del os.environ["WEB_TEST_FIRST"]
             del os.environ["WEB_TEST_SECOND"]
+
+    def test_remote_firmware_lifecycle(self):
+        device_server = BoundedHttpServer(("127.0.0.1", 0), DeviceHandler)
+        device_server.origin = ORIGIN
+        device_server.store = SettingsStore(Path(self.temp.name))
+        accounts = {"luna": {"token": "synthetic-token"}, "musya": {"token": "another-token"}}
+        device_server.accounts = Accounts({}, accounts)
+        thread = Thread(target=device_server.serve_forever, daemon=True)
+        thread.start()
+
+        def device_call(path="/api/device/firmware", report=None, device="luna", origin=None):
+            connection = http.client.HTTPConnection("127.0.0.1", device_server.server_port, timeout=5)
+            headers = {}
+            if device:
+                token = base64.b64encode(f"{device}:{accounts[device]['token']}".encode()).decode()
+                headers["Authorization"] = "Basic " + token
+            if report is not None:
+                headers["Content-Type"] = "application/json"
+                report = json.dumps(report).encode()
+            if origin:
+                headers["Origin"] = origin
+            try:
+                connection.request("POST" if report is not None else "GET", path, report, headers)
+                response = connection.getresponse()
+                data = response.read()
+                if response.getheader("Content-Type").startswith("application/json"):
+                    data = json.loads(data)
+                return response.status, data
+            finally:
+                connection.close()
+
+        try:
+            route = "/devices/luna/firmware"
+            image = firmware_fixture()
+            self.register(self.owner, "owner")
+            self.owner.call("/pair", {"code": "ABCD-EFGH-JKMN"})
+            self.assertEqual(self.owner.call(route)[0], 403)
+            self.assertEqual(self.owner.call(route, image)[0], 403)
+            self.admin.call("/login", {"login": "admin", "password": ADMIN_PASSWORD})
+            self.assertEqual(self.admin.call(route)[1], {"current": None, "job": None})
+            self.assertEqual(device_call(device=None)[0], 401)
+            self.assertEqual(device_call(origin=ORIGIN)[0], 403)
+            self.assertEqual(device_call()[1], {"id": 0})
+
+            old = "0.1.0 (Dec 19 2026 10:00:00, abcdef12)"
+            target = "0.1.1 (Dec 20 2026 12:34:56, 12345678)"
+            report = {"id": 0, "status": "waiting", "progress": 0, "version": old,
+                      "failure": "", "variant": "petbox"}
+            self.assertEqual(device_call(report=report)[0], 200)
+            self.assertEqual(self.admin.call(route, image, csrf=False)[0], 403)
+            self.assertEqual(self.admin.call(route, b"bad")[0], 400)
+            corrupt = bytearray(image)
+            corrupt[200] ^= 1
+            self.assertEqual(self.admin.call(route, bytes(corrupt))[0], 400)
+            self.assertEqual(self.admin.call(route, firmware_fixture(b"petbox_gift"))[0], 400)
+            status, state = self.admin.call(route, image)
+            self.assertEqual(status, 202)
+            self.assertEqual(state["current"]["version"], old)
+            self.assertEqual(state["job"]["version"], target)
+            self.assertEqual(state["job"]["status"], "waiting")
+            job = device_call()[1]
+            self.assertGreater(job["id"], 0)
+            self.assertEqual(job, device_call()[1])
+            self.assertEqual(device_call(device="musya")[1], {"id": 0})
+            path = job["url"][len(ORIGIN):]
+            self.assertEqual(device_call(path, device=None), (200, image))
+            self.assertEqual(device_call(path + "x", device=None)[0], 404)
+            self.assertEqual(self.admin.call(route, image)[0], 409)
+
+            report["id"] = job["id"]
+            report.update(status="downloading", progress=42)
+            self.assertEqual(device_call(report=report)[0], 200)
+            self.assertEqual(self.admin.call(route)[1]["job"]["progress"], 42)
+            self.assertEqual(device_call(report=dict(report, progress=12))[0], 200)
+            self.assertEqual(self.admin.call(route)[1]["job"]["progress"], 42)
+            self.assertEqual(device_call(path, device=None), (200, image))
+            self.assertEqual(device_call(report=report, device="musya")[0], 200)
+            self.assertEqual(self.admin.call("/devices/musya/firmware")[1]["current"], None)
+            self.assertEqual(device_call(report=dict(report, status="restarting", progress=100))[0], 200)
+            self.assertEqual(device_call()[1], job)
+            report.update(status="installed", progress=100, version=target)
+            self.assertEqual(device_call(report=report)[0], 200)
+            self.assertEqual(device_call(report=report)[0], 200)
+            self.assertEqual(device_call()[1], {"id": 0})
+            self.assertEqual(device_call(path, device=None)[0], 404)
+            self.assertEqual(self.admin.call(route)[1]["current"]["version"], target)
+
+            report.update(status="rollback", version=old, failure="rollback")
+            self.assertEqual(device_call(report=report)[0], 200)
+            self.assertEqual(self.admin.call(route)[1]["job"]["status"], "rollback")
+            self.assertEqual(self.admin.call(route, image)[0], 202)
+            second = device_call()[1]
+            self.assertNotEqual(second["id"], job["id"])
+            self.assertEqual(device_call(report=report)[0], 200)
+            state = self.admin.call(route)[1]
+            self.assertEqual(state["current"]["version"], old)
+            self.assertEqual(state["job"]["id"], second["id"])
+            self.assertEqual(state["job"]["status"], "waiting")
+            report.update(id=second["id"], status="installed", failure="",
+                          version="0.1.1 (Dec 20 2026 12:34:56, 87654321)")
+            self.assertEqual(device_call(report=report)[0], 200)
+            state = self.admin.call(route)[1]
+            self.assertEqual(state["job"]["status"], "failed")
+            self.assertEqual(state["job"]["failure"], "version_mismatch")
+        finally:
+            device_server.shutdown()
+            device_server.server_close()
+            thread.join()
 
     def test_password_change_revokes_sessions(self):
         self.register(self.owner, "owner")

@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from voice_gateway import (
     CONTEXT_HEADER, CONVERSATION_HEADER, NAME_HEADER, REPLY_HEADER, REPLY_PCM_MEDIA, STREAM_MEDIA, VOICE_STATE_HEADER,
-    Conversations, SpeechHandler, VoiceServer, conversation_memory_scope, pcm_wav,
+    Conversations, SpeechHandler, VoiceServer, conversation_memory_scope, novelty_request, pcm_wav,
 )
 from voice_history import VoiceHistory
 
@@ -108,6 +108,54 @@ class VoiceGatewayCheck(unittest.TestCase):
 
     def test_parallel_synthesis(self):
         self.check_overlap("synthesis")
+
+    def test_new_fact_request_uses_conversation_and_excludes_previously_told_facts(self):
+        phrases = ("я же сказал я не хочу говорить о себе давай ты что нибудь расскажи интересное",
+                   "расскажи интересный факт", "еще", "по поводу того факта")
+        answers = ("У осьминогов три сердца.", "У Венеры сутки длиннее года.",
+                   "Некоторые грибы светятся в темноте.", "Что именно тебя интересует?")
+        self.assertTrue(novelty_request("расскажи что-нибудь интересное"))
+        self.assertTrue(novelty_request("давай ты что нибудь расскажи интересно"))
+        self.assertTrue(novelty_request("еще", ((phrases[1], answers[1]), ("еще", answers[2]))))
+        self.assertFalse(novelty_request("еще", (("расскажи подробнее", answers[1]),)))
+        self.assertFalse(novelty_request("расскажи интересный факт про космос"))
+        self.assertFalse(novelty_request("расскажи интересный факт и включи музыку"))
+
+        pcm = b"\x05\x20"
+        port, auth, _ = self.start_gateway("Alpha", lambda audio: phrases[audio[0]],
+                                          lambda spoken, gender: pcm_wav(pcm), profile="alpha.json")
+        catalog = "23;0;0;0;0;3;1\nУтренний мотив\0".encode()
+
+        def complete(endpoint, prompt, **options):
+            messages = prompt["messages"]
+            index = phrases.index(messages[-1]["content"])
+            system = messages[0]["content"]
+            if index < 3:
+                self.assertNotIn("response_format", prompt)
+                self.assertEqual(prompt["temperature"], 0.8)
+                self.assertIn("не повторяй тот же смысл", system)
+                self.assertIn("перечень исключений", system)
+                if index:
+                    self.assertIn(answers[0], system)
+                if index == 2:
+                    self.assertIn({"role": "assistant", "content": answers[1]}, messages)
+            else:
+                self.assertNotIn("Пользователь просит новый занимательный факт", system)
+                self.assertNotEqual(prompt["temperature"], 0.8)
+            answer = answers[index]
+            if "response_format" in prompt:
+                answer = json.dumps({"steps": [], "answer": answer}, ensure_ascii=False)
+            return json.dumps({"choices": [{"message": {"content": answer}}]}, ensure_ascii=False).encode()
+
+        with patch("voice_gateway.local_completion", side_effect=complete):
+            first = self.speech(port, auth, b"\x00\x20", name="Alpha", catalog=catalog)
+            self.assert_reply(first, answers[0], pcm)
+            second = self.speech(port, auth, b"\x01\x20", name="Alpha", catalog=catalog)
+            token = self.assert_reply(second, answers[1], pcm)
+            third = self.speech(port, auth, b"\x02\x20", token=token)
+            self.assert_reply(third, answers[2], pcm)
+            fourth = self.speech(port, auth, b"\x03\x20", token=token)
+            self.assert_reply(fourth, answers[3], pcm)
 
     def test_persistent_memory_with_catalog_keeps_new_tokens_and_isolates_profiles(self):
         memory = self.directory / "shared.sqlite3"

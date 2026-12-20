@@ -175,4 +175,10 @@ class PortalStore(SettingsStore):
             cursor = db.execute("""
                 INSERT INTO web_voice_jobs(device,preset,requested_at,state) VALUES(?,?,?,'queued')
                 """, (device, preset, int(time.time())))
-            return cursor.lastrowid
+            job = cursor.lastrowid
+        # Исполнитель получает событие после фиксации задания. Таймер восстанавливает пропущенное событие.
+        try:
+            self.path.with_name("web-voice.request").touch()
+        except OSError:
+            pass
+        return job

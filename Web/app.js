@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const state = {session:null, devices:[], selected:null, tab:"overview", register:false, code:new URLSearchParams(location.hash.slice(1)).get("pair"), revision:0};
+const state = {session:null, devices:[], selected:null, tab:"overview", register:false, code:new URLSearchParams(location.hash.slice(1)).get("pair"), revision:0, firmwareRevision:0};
 if (location.hash) history.replaceState(null,"",location.pathname);
 const errors = {
   bad_account:"Логин должен содержать 3–48 латинских букв, цифр, точек или дефисов. Пароль — от 10 символов.",
@@ -9,7 +9,11 @@ const errors = {
   already_bound:"К вашему аккаунту уже привязана колонка.", device_owned:"Эта колонка привязана к другому аккаунту.",
   pending:"Предыдущее изменение ещё ожидает применения.", no_snapshot:"Колонка ещё не передала настройки.",
   unsupported_setting:"Эта настройка пока недоступна на колонке.", bad_setting:"Проверьте значение настройки.",
-  session_required:"Войдите снова.", unavailable:"Не удалось связаться с сервером.", forbidden:"Недостаточно прав."
+  session_required:"Войдите снова.", unavailable:"Не удалось связаться с сервером.", forbidden:"Недостаточно прав.",
+  bad_firmware:"Выберите подписанный файл приложения PetBox (.bin).",
+  firmware_variant:"Прошивка предназначена для другого варианта PetBox.",
+  firmware_pending:"Колонка ещё обновляется. Дождитесь результата.",
+  body_size:"Файл превышает допустимый размер."
 };
 const el = (tag, cls, text) => {
   const item=document.createElement(tag); if(cls) item.className=cls; if(text!==undefined&&text!==null) item.textContent=String(text); return item;
@@ -24,14 +28,14 @@ function displayError(error) { return errors[error.message] || "Не удало�
 async function api(path, body) {
   const options={cache:"no-store",credentials:"same-origin",headers:{}};
   if(body!==undefined) {
-    options.method="POST"; options.headers["Content-Type"]="application/json"; options.headers["X-PetBox-Request"]="1";
+    options.method="POST"; options.headers["Content-Type"]=body instanceof Blob?"application/octet-stream":"application/json"; options.headers["X-PetBox-Request"]="1";
     if(state.session) options.headers["X-CSRF-Token"]=state.session.csrf;
-    options.body=JSON.stringify(body);
+    options.body=body instanceof Blob?body:JSON.stringify(body);
   }
   let response;
   try { response=await fetch("/web/api"+path,options); } catch { throw new Error("unavailable"); }
   let data;
-  try { data=await response.json(); } catch { throw new Error("unavailable"); }
+  try { data=await response.json(); } catch { throw new Error(response.status===413?"body_size":"unavailable"); }
   if(!response.ok) throw new Error(data.error||"unavailable");
   return data;
 }
@@ -54,8 +58,22 @@ function metric(label,value) {
 function empty(title,description,action) {
   const e=el("section","card empty"); e.append(el("h2","",title),el("p","",description)); if(action) e.append(action); return e;
 }
+const viewStorage="petbox-view";
+function restoreView() {
+  try {
+    const saved=JSON.parse(sessionStorage.getItem(viewStorage));
+    if(saved&&saved.login===state.session.login) {
+      state.selected=typeof saved.device==="string"?saved.device:null;
+      state.tab=Object.hasOwn(tabs,saved.tab)?saved.tab:"overview";
+    }
+  } catch {}
+}
+function rememberView() {
+  try {sessionStorage.setItem(viewStorage,JSON.stringify({login:state.session.login,device:state.selected,tab:state.tab}));} catch {}
+}
 function showAuth() {
-  state.session=null; state.selected=null; state.devices=[]; state.revision++;
+  state.session=null; state.selected=null; state.devices=[]; state.tab="overview"; state.revision++;
+  try {sessionStorage.removeItem(viewStorage);} catch {}
   $("workspace").hidden=true; $("auth").hidden=false;
   $("auth-form").reset(); showNotice($("auth-error"),"");
 }
@@ -82,14 +100,18 @@ async function workspace() {
   $("account-name").textContent=state.session.login; $("account-avatar").textContent=state.session.login[0].toUpperCase();
   $("account-role").textContent=state.session.role==="admin"?"Администратор":"Владелец";
   $("pair-open").hidden=state.session.role!=="owner"||!!state.session.device;
+  restoreView();
   await reloadDevices();
   if(state.code&&state.session.role==="owner") openPair();
 }
 async function reloadDevices() {
   try {
+    const selected=state.selected;
     state.devices=await api("/devices");
-    if(!currentDevice()) state.selected=state.devices[0]?.device_id||null;
-    renderSidebar(); await render();
+    if(!currentDevice()) {state.selected=state.devices[0]?.device_id||null;state.tab="overview";}
+    renderSidebar();
+    if(state.tab==="voice"&&state.selected===selected&&$("voice-journal"))await refreshVoice(true);
+    else await render();
   } catch(error) {
     if(error.message==="session_required") return showAuth();
     showNotice($("global-notice"),displayError(error),true);
@@ -98,14 +120,16 @@ async function reloadDevices() {
 function renderSidebar() {
   const list=$("device-list"); list.replaceChildren();
   for(const d of state.devices) {
-    const b=button("","nav-button"+(d.device_id===state.selected?" selected":""),()=>{state.selected=d.device_id;state.tab="overview";renderSidebar();render();});
+    const b=button("","nav-button"+(d.device_id===state.selected?" selected":""),()=>{state.selected=d.device_id;showNotice($("global-notice"),"");renderSidebar();render();});
     b.append(el("span","device-dot"+(d.online?" online":"")),el("span","",deviceName(d)));
     list.append(b);
   }
 }
-const tabs={overview:"Обзор",settings:"Настройки",voice:"Голосовой шлюз",music:"Музыка",diagnostics:"Диагностика"};
+const tabs={overview:"Обзор",settings:"Настройки",voice:"Голосовой шлюз",music:"Музыка",firmware:"Прошивка",diagnostics:"Диагностика"};
 async function render() {
   const revision=++state.revision,d=currentDevice(),content=$("content"),admin=state.session.role==="admin";
+  if(!Object.hasOwn(tabs,state.tab)||(!admin&&!["overview","settings"].includes(state.tab)))state.tab="overview";
+  rememberView();
   $("tabs").hidden=!d; $("refresh").hidden=!d;
   $("page-title").textContent=d?deviceName(d):"Колонки";
   $("section-label").textContent=admin?"Управление устройствами":"Моё устройство";
@@ -126,11 +150,99 @@ async function render() {
     const data=await api(devicePath(state.tab)); if(revision!==state.revision) return;
     if(state.tab==="voice") content.replaceChildren(...renderVoice(data));
     if(state.tab==="music") content.replaceChildren(renderMusic(data));
+    if(state.tab==="firmware") content.replaceChildren(...renderFirmware(data,d));
     if(state.tab==="diagnostics") content.replaceChildren(renderDiagnostics(data,d));
   } catch(error) {
     if(revision!==state.revision) return;
     content.replaceChildren(empty("Служба недоступна",displayError(error),button("Повторить","secondary",render)));
   }
+}
+const firmwareStates={
+  waiting:"Ожидает простоя колонки", downloading:"Загрузка прошивки", restarting:"Перезапуск и проверка",
+  installed:"Обновление установлено", failed:"Не удалось обновить", rollback:"Восстановлена предыдущая прошивка"
+};
+const firmwareFailures={
+  offline:"Нет подключения к Wi-Fi", clock:"Не установлено время", timeout:"Истекло время загрузки",
+  download:"Ошибка скачивания", variant:"Другой вариант PetBox", image:"Ошибка проверки образа",
+  storage:"Ошибка записи", rollback:"Ошибка запуска", version_mismatch:"Колонка сообщила другую версию"
+};
+function updateFirmwareView(data,info,form) {
+  const {current,job}=data, active=job&&["waiting","downloading","restarting"].includes(job.status);
+  info.replaceChildren();
+  if(job) {
+    const indicator=status(firmwareStates[job.status]||"Неизвестно",
+      job.status==="installed",["failed","rollback"].includes(job.status));
+    indicator.classList.add("firmware-status");info.append(indicator);
+    if(job.status==="downloading") {
+      const progress=el("progress","firmware-progress");
+      progress.value=job.progress;progress.max=100;progress.setAttribute("aria-label","Загрузка прошивки");
+      const meter=el("div","firmware-meter");
+      meter.append(progress,el("strong","",job.progress+"%"));info.append(meter);
+    }
+    if(job.failure) info.append(row("Причина",firmwareFailures[job.failure]||job.failure));
+  }
+  info.append(row("Текущая версия",current?.version||"Колонка ещё не сообщила версию"));
+  if(current) info.append(row("Вариант",current.variant==="petbox_gift"?"Подарочная":"Обычная"));
+  if(job) info.append(row("Загруженная версия",job.version),row("Отправлено",dt(job.requested_at)));
+  else info.append(row("Обновление","Нет загруженной прошивки"));
+  if(current) info.append(row("Последний отчёт",dt(current.reported_at)));
+  form.dataset.pending=active?"1":"0";
+  form.hidden=!!active;
+  form.previousElementSibling.textContent=active
+    ?"Дождитесь окончания обновления, чтобы загрузить следующий файл."
+    :"Колонка установит прошивку автоматически, когда освободится.";
+  if(form.dataset.uploading!=="1") {
+    form.image.disabled=!!active;
+    form.chooseImage.disabled=!!active;
+    form.submitImage.disabled=!!active||!form.image.files.length;
+  }
+}
+function renderFirmware(data,d) {
+  const overview=card("Состояние прошивки"),info=el("div");
+  info.id="firmware-info";overview.append(info);
+  const upload=card("Новая прошивка"),form=el("form","firmware-form");
+  form.id="firmware-form";
+  const description=el("p","muted","Колонка установит прошивку автоматически, когда освободится.");
+  const label=el("div","firmware-picker"),input=el("input");
+  input.type="file";input.name="image";input.accept=".bin";input.hidden=true;
+  const choose=button("Выбрать файл","secondary",()=>input.click()),filename=el("span","muted","Файл не выбран");
+  choose.name="chooseImage";
+  choose.setAttribute("aria-label","Выбрать подписанный файл приложения (.bin)");
+  label.append(el("small","","Подписанный файл приложения (.bin)"),choose,filename,input);
+  const submit=el("button","primary","Загрузить и обновить");submit.type="submit";submit.name="submitImage";
+  const notice=el("p","notice");notice.hidden=true;notice.setAttribute("role","status");
+  form.append(label,submit,notice);upload.append(description,form);
+  input.addEventListener("change",()=>{
+    filename.textContent=input.files[0]?.name||"Файл не выбран";
+    submit.disabled=!input.files.length||form.dataset.pending==="1";
+  });
+  form.addEventListener("submit",async event=>{
+    event.preventDefault();
+    const file=input.files[0];if(!file||form.dataset.pending==="1"||form.dataset.uploading==="1")return;
+    if(!file.name.toLowerCase().endsWith(".bin"))return showNotice(notice,errors.bad_firmware,true);
+    if(file.size>0x780000)return showNotice(notice,errors.body_size,true);
+    ++state.firmwareRevision;form.dataset.uploading="1";input.disabled=true;submit.disabled=true;choose.disabled=true;
+    showNotice(notice,"Загружаем файл на сервер…");
+    try {
+      const result=await api("/devices/"+encodeURIComponent(d.device_id)+"/firmware",file);
+      form.reset();filename.textContent="Файл не выбран";showNotice(notice,"");
+      updateFirmwareView(result,info,form);
+    } catch(error) {showNotice(notice,displayError(error),true);}
+    finally {
+      form.dataset.uploading="0";input.disabled=form.dataset.pending==="1";
+      submit.disabled=input.disabled||!input.files.length;
+      choose.disabled=input.disabled;
+    }
+  });
+  updateFirmwareView(data,info,form);
+  return [overview,upload];
+}
+async function refreshFirmware() {
+  const info=$("firmware-info"),form=$("firmware-form"),revision=++state.firmwareRevision;
+  if(!info||!form||form.dataset.uploading==="1")return;
+  const data=await api(devicePath("firmware"));
+  if(revision===state.firmwareRevision&&state.tab==="firmware"&&info.isConnected&&form.dataset.uploading!=="1")
+    updateFirmwareView(data,info,form);
 }
 function renderOverview(d) {
   const grid=el("div","overview"),hero=card();hero.classList.add("hero");
@@ -296,45 +408,245 @@ function renderWeather(d) {
   if(d.pending)for(const node of c.querySelectorAll("input,button"))node.disabled=true;
   return c;
 }
-function renderVoice(data) {
+function renderVoiceOverview(data) {
   const overview=card("Состояние шлюза");
+  overview.id="voice-overview";
   const s=data.status||{};
+  overview.dataset.snapshot=JSON.stringify([data.available,s.requests,s.errors,s.last_seen,s.model_ready]);
   overview.append(row("Связь",status(data.available?"Шлюз отвечает":"Шлюз недоступен",data.available,!data.available)));
   if(data.available) {
     const m=el("div","metrics");m.append(metric("Запросы",s.requests??0),metric("Ошибки",s.errors??0),metric("Последняя активность",dt(s.last_seen)));
     overview.append(m,row("Готовность модели",s.model_ready===null?"Ещё нет запросов":s.model_ready?"Готова":"Не готова"));
   }
-  const configuration=card("Распознавание и озвучивание"),c=data.configuration;
+  return overview;
+}
+function updateVoiceOverview(data) {
+  const current=$("voice-overview"),next=renderVoiceOverview(data);
+  if(current&&current.dataset.snapshot!==next.dataset.snapshot)current.replaceWith(next);
+}
+function updateVoiceConfiguration(details,c) {
+  details.replaceChildren();
   if(c) {
-    configuration.append(row("STT",[c.stt?.backend,c.stt?.model].filter(Boolean).join(" · ")||"Неизвестно"),
+    details.append(row("STT",[c.stt?.backend,c.stt?.model].filter(Boolean).join(" · ")||"Неизвестно"),
       row("Резерв STT",c.stt?.fallback||"Не задан"),row("Языковая модель",c.llm?.backend||"Неизвестно"));
-    for(const provider of c.llm?.providers||[]) configuration.append(row(provider.provider||"LLM",provider.model||""));
-    if(c.llm?.model) configuration.append(row("Модель",c.llm.model));
-    configuration.append(row("Синтез речи",[c.tts?.backend,c.tts?.female,c.tts?.male].filter(Boolean).join(" · ")||"Неизвестно"));
-  } else configuration.append(el("p","muted","Конфигурация моделей ещё не опубликована."));
+    for(const provider of c.llm?.providers||[]) details.append(row(provider.provider||"LLM",provider.model||""));
+    if(c.llm?.model) details.append(row("Модель",c.llm.model));
+    details.append(row("Синтез речи",[c.tts?.backend,c.tts?.female,c.tts?.male].filter(Boolean).join(" · ")||"Неизвестно"));
+  } else details.append(el("p","muted","Конфигурация моделей ещё не опубликована."));
+}
+const voiceJobLabels={queued:"Запрос в очереди",running:"Применяется",done:"Профиль применён",failed:"Не удалось применить"};
+function updateVoiceJob(job,notice,apply) {
+  const pending=["queued","running"].includes(job?.state);
+  showNotice(notice,voiceJobLabels[job?.state]||"",job?.state==="failed");
+  apply.disabled=pending;
+  return pending;
+}
+function watchVoiceJob(path,notice,apply,details) {
+  const watch=String(Number(notice.dataset.watch||0)+1);notice.dataset.watch=watch;
+  const watching=()=>notice.isConnected&&notice.dataset.watch===watch;
+  const poll=async()=>{
+    if(!watching())return;
+    try {
+      const {job}=await api(path+"/voice-preset");
+      if(!watching())return;
+      if(updateVoiceJob(job,notice,apply)) {
+        setTimeout(poll,1500);return;
+      }
+      apply.disabled=true;
+      const data=await voiceSnapshot(path,$("voice-journal"));
+      if(watching()) {
+        updateVoiceConfiguration(details,data.configuration);
+        apply.disabled=false;
+      }
+    } catch(error) {
+      if(error.message==="session_required")return showAuth();
+      if(watching())setTimeout(poll,1500);
+    }
+  };
+  setTimeout(poll,1500);
+}
+function voiceText(...values) {
+  return values.find(value=>typeof value==="string"&&value.trim())?.trim()||"";
+}
+function voiceEventText(event) {
+  const transcript=voiceText(event.transcript,event.text,event.heard,event.music_transcript);
+  const command=["command","music_fallback"].includes(event.route)||event.output==="command"||
+    /^(PLAN|ACTION) /.test(voiceText(event.answer,event.caption));
+  const answer=voiceText(event.spoken_answer,command?"":event.answer,command?"":event.caption).replace(/^ANSWER /,"");
+  let note="",problem=false;
+  if(event.interrupted) {
+    note=event.interrupted_phase==="upload"?"Запись прервана":event.interrupted_phase==="download"?"Передача ответа прервана":"Запрос прерван";
+    problem=true;
+  } else if(event.error) {
+    note=({
+      speech_not_recognized:"Речь не распознана",stt_failed:"Ошибка распознавания речи",
+      tts_failed:"Ошибка озвучивания",tts_stream_failed:"Озвучивание не завершилось",
+      connection_closed:"Соединение прервано"
+    })[event.error]||"Не удалось обработать запрос";
+    problem=event.error!=="speech_not_recognized";
+  } else if(command&&!answer) note="Команда передана колонке";
+  else if(event.route==="reply_resume_noise") note="Шум. Продолжено воспроизведение ответа";
+  else if(event.route==="reply_resume"&&!answer) note="Запрошено продолжение ответа";
+  else if(event.route==="barge_wait") note="Ожидание продолжения разговора";
+  else if(event.route==="music"&&!answer) note="Фоновое распознавание, команды нет";
+  else if(!transcript&&!answer) note="Запись без распознанной речи";
+  return {transcript,answer,note,problem,background:event.route==="music"||event.route==="reply_resume_noise"};
+}
+function changedText(node,value) {
+  if(node.textContent!==value)node.textContent=value;
+}
+function chatBubble(side) {
+  const bubble=el("div","chat-bubble "+side);
+  bubble.append(el("small","chat-speaker"),el("p","chat-message"));
+  return bubble;
+}
+function createVoiceTurn(key) {
+  const turn=el("article","chat-turn");turn.dataset.key=key;
+  const details=el("details","chat-details");
+  details.append(el("summary"),el("pre"));
+  turn.append(el("time","chat-time"),chatBubble("chat-user"),chatBubble("chat-reply"),el("p","chat-note"),details);
+  return turn;
+}
+function updateVoiceTurn(turn,event,device,path) {
+  const {transcript,answer,note,problem,background}=voiceEventText(event),
+    stamp=turn.querySelector(".chat-time"),user=turn.querySelector(".chat-user"),
+    reply=turn.querySelector(".chat-reply"),messageNote=turn.querySelector(".chat-note"),
+    details=turn.querySelector(".chat-details"),recording=event.recording===true;
+  stamp.hidden=!event.time;
+  if(event.time) {
+    const date=new Date(typeof event.time==="number"?event.time*1000:event.time);
+    if(Number.isFinite(date.valueOf())) {
+      stamp.dateTime=date.toISOString();
+      changedText(stamp,date.toLocaleString("ru-RU",{day:"2-digit",month:"short",hour:"2-digit",minute:"2-digit",second:"2-digit"}));
+    } else stamp.hidden=true;
+  }
+  user.hidden=!transcript&&!recording;
+  changedText(user.querySelector(".chat-speaker"),background?"Распознано":"Вы");
+  changedText(user.querySelector(".chat-message"),transcript||"Речь не распознана");
+  user.querySelector(".chat-message").classList.toggle("muted",!transcript);
+  let player=user.querySelector(".chat-recording");
+  if(recording&&!player) {
+    player=el("div","chat-recording");
+    const audio=el("audio");audio.controls=true;audio.preload="none";audio.src="/web/api"+path+"/audio/"+event.id;
+    audio.setAttribute("aria-label","Запись с микрофона");
+    player.append(el("small","muted","Запись с микрофона"),audio);user.append(player);
+  } else if(!recording&&player)player.remove();
+  user.classList.toggle("has-recording",recording);
+  reply.hidden=!answer;
+  changedText(reply.querySelector(".chat-speaker"),device);
+  changedText(reply.querySelector(".chat-message"),answer);
+  messageNote.hidden=!note||(recording&&!transcript&&note==="Речь не распознана");
+  messageNote.classList.toggle("error",problem);changedText(messageNote,note);
+  const total=event.total_ms??event.timings?.total_ms;
+  changedText(details.querySelector("summary"),"Подробности"+(Number.isFinite(total)?" · "+total+" мс":""));
+  changedText(details.querySelector("pre"),JSON.stringify(event,null,2));
+}
+function chatAtBottom(log) {
+  return log.scrollHeight-log.scrollTop-log.clientHeight<4;
+}
+function updateChatFragment(log) {
+  const previous=log.querySelector(".chat-fragment");
+  let fragment=null;
+  if(chatAtBottom(log)) {
+    const top=log.getBoundingClientRect().top;
+    const first=Array.from(log.children).find(turn=>turn.getBoundingClientRect().bottom>top);
+    if(first&&first!==log.lastElementChild) {
+      const bounds=first.getBoundingClientRect(),audio=first.querySelector("audio");
+      // Короткий обрывок предыдущей реплики у верхней границы не мешает чтению последних сообщений.
+      // При прокрутке вверх реплика сразу возвращается целиком; ее высота не меняется.
+      if(bounds.top<top-1&&bounds.bottom-top<96&&!first.contains(document.activeElement)&&(!audio||audio.paused))
+        fragment=first;
+    }
+  }
+  if(previous!==fragment){previous?.classList.remove("chat-fragment");fragment?.classList.add("chat-fragment");}
+}
+function updateVoiceJournal(journal,data) {
+  const log=journal.querySelector(".voice-chat"),empty=journal.querySelector(".chat-empty");
+  // При временной недоступности шлюза сохраняется уже полученная переписка.
+  if(!data.available) {
+    empty.hidden=log.childElementCount>0;
+    log.hidden=!log.childElementCount;
+    changedText(empty,"Журнал временно недоступен.");
+    return;
+  }
+  const device=deviceName(currentDevice()),path="/devices/"+encodeURIComponent(state.selected);
+  const events=(Array.isArray(data.events)?data.events:[]).filter(event=>event&&Number.isSafeInteger(event.id)&&event.id>0);
+  events.sort((a,b)=>a.id-b.id);
+  const keyOf=event=>JSON.stringify([data.status?.started_at||"",event.id,event.time||""]);
+  const keys=new Set(events.map(keyOf)),before=Array.from(log.children),previousTop=log.scrollTop;
+  const atBottom=chatAtBottom(log);
+  const bounds=log.getBoundingClientRect();
+  const anchor=atBottom?null:before.find(node=>keys.has(node.dataset.key)&&node.getBoundingClientRect().bottom>bounds.top);
+  const anchorTop=anchor?.getBoundingClientRect().top;
+  const existing=new Map(before.map(node=>[node.dataset.key,node]));
+  for(const node of before)if(!keys.has(node.dataset.key))node.remove();
+  for(const [index,event] of events.entries()) {
+    const key=keyOf(event),turn=existing.get(key)||createVoiceTurn(key);
+    updateVoiceTurn(turn,event,device,path);
+    if(log.children[index]!==turn)log.insertBefore(turn,log.children[index]||null);
+  }
+  empty.hidden=events.length>0;
+  changedText(empty,"Журнал пока пуст.");
+  log.hidden=!events.length;
+  if(atBottom)log.scrollTop=log.scrollHeight;
+  else if(anchor?.isConnected)log.scrollTop=previousTop+anchor.getBoundingClientRect().top-anchorTop;
+  else log.scrollTop=previousTop;
+  updateChatFragment(log);
+}
+async function voiceSnapshot(path,journal) {
+  const revision=journal?String(Number(journal.dataset.snapshot||0)+1):"";
+  if(journal)journal.dataset.snapshot=revision;
+  const data=await api(path+"/voice");
+  if(journal?.isConnected&&journal.dataset.snapshot===revision) {
+    updateVoiceOverview(data);updateVoiceJournal(journal,data);
+  }
+  return data;
+}
+async function refreshVoice(manual=false) {
+  const journal=$("voice-journal");
+  if(!journal||journal.dataset.refreshing==="1")return;
+  journal.dataset.refreshing="1";
+  try {
+    const data=await voiceSnapshot("/devices/"+encodeURIComponent(state.selected),journal);
+    if(manual&&journal.isConnected)updateVoiceConfiguration($("voice-configuration"),data.configuration);
+  }
+  finally{journal.dataset.refreshing="0";}
+}
+function renderVoice(data) {
+  const overview=renderVoiceOverview(data);
+  const configuration=card("Распознавание и озвучивание"),details=el("div");
+  configuration.id="voice-profile";
+  details.id="voice-configuration";
+  updateVoiceConfiguration(details,data.configuration);
+  configuration.append(details);
   if(data.presets?.length) {
     const select=el("select");select.setAttribute("aria-label","Профиль моделей");
     for(const preset of data.presets) {const option=el("option","",preset.label);option.value=preset.id;select.append(option);}
-    const b=button("Применить","primary",async()=>{b.disabled=true;try{await api(devicePath("voice-preset"),{preset:select.value});render();}catch(error){showNotice($("global-notice"),displayError(error),true);b.disabled=false;}});
+    const notice=el("div","notice");notice.setAttribute("role","status");
+    const path="/devices/"+encodeURIComponent(state.selected);
+    const b=button("Применить","primary",async()=>{
+      b.disabled=true;
+      try {
+        await api(path+"/voice-preset",{preset:select.value});
+        if(notice.isConnected) {
+          updateVoiceJob({state:"queued"},notice,b);watchVoiceJob(path,notice,b,details);
+        }
+      } catch(error) {
+        if(notice.isConnected){showNotice(notice,displayError(error),true);b.disabled=false;}
+      }
+    });
     configuration.append(settingRow("Профиль моделей","Применение перезапускает голосовую службу",select,b));
-    if(data.job) {
-      const jobLabels={queued:"Запрос в очереди",running:"Применяется",done:"Профиль применён",failed:"Не удалось применить"};
-      configuration.append(el("div","notice"+(data.job.state==="failed"?" error":""),jobLabels[data.job.state]||data.job.state));
-      b.disabled=["queued","running"].includes(data.job.state);
-    }
+    configuration.append(notice);
+    if(updateVoiceJob(data.job,notice,b))watchVoiceJob(path,notice,b,details);
   } else configuration.append(el("p","muted","Доступные для переключения профили не настроены."));
-  const journal=card("Журнал голосовых запросов");const log=el("div","log-list");
-  for(const event of [...(data.events||[])].reverse()) {
-    const details=el("details","log-item"),summary=el("summary"),heading=el("strong","",event.text||event.transcript||event.heard||event.error||"Запрос "+event.id),
-      time=el("small","",dt(event.time)),timings=event.timings||{},total=event.total_ms??timings.total_ms;
-    summary.append(heading,time,el("span","chip"+(event.error?" error":""),event.error?"Ошибка":total!==undefined?total+" мс":"Готово"));
-    details.append(summary);
-    const pre=el("pre","",JSON.stringify(event,null,2));details.append(pre);
-    if(event.recording) {const audio=el("audio");audio.controls=true;audio.preload="none";audio.src=devicePath("audio/"+event.id);details.append(audio);}
-    log.append(details);
-  }
-  if(!log.childElementCount) log.append(el("p","muted","Журнал пока пуст."));
-  journal.append(log); const grid=el("div","voice-grid"); grid.append(configuration,journal); return [overview,grid];
+  const journal=card("Журнал голосовых запросов"),log=el("div","voice-chat"),empty=el("p","muted chat-empty");
+  journal.id="voice-journal";
+  log.tabIndex=0;log.setAttribute("role","log");log.setAttribute("aria-label","Переписка с колонкой");
+  log.addEventListener("scroll",()=>updateChatFragment(log),{passive:true});
+  log.addEventListener("toggle",()=>updateChatFragment(log),true);
+  journal.append(log,empty);updateVoiceJournal(journal,data);
+  requestAnimationFrame(()=>{if(log.isConnected){log.scrollTop=log.scrollHeight;updateChatFragment(log);}});
+  const grid=el("div","voice-grid");grid.append(overview,configuration,journal);return [grid];
 }
 function renderMusic(data) {
   const c=card("Музыкальные сервисы");
@@ -410,6 +722,7 @@ $("password-form").addEventListener("submit",async event=>{
   finally{b.disabled=false;}
 });
 $("refresh").addEventListener("click",()=>reloadDevices());
+window.addEventListener("resize",()=>{const log=$("voice-journal")?.querySelector(".voice-chat");if(log)updateChatFragment(log);});
 setInterval(async()=>{
   if(!state.session||!state.selected) return;
   const before=currentDevice();
@@ -420,7 +733,11 @@ setInterval(async()=>{
     state.devices=devices;if(sidebarChanged)renderSidebar();
     const after=currentDevice();
     if(!after){state.selected=devices[0]?.device_id||null;state.tab="overview";renderSidebar();await render();return;}
-    if(before?.pending&&!after?.pending||before?.online!==after?.online) {
+    if(state.tab==="firmware") {
+      await refreshFirmware();
+    } else if(state.tab==="voice") {
+      await refreshVoice();
+    } else if(before?.pending&&!after?.pending||before?.online!==after?.online) {
       if(before?.pending&&!after?.pending) showNotice($("global-notice"),after.last_result?.saved?"Настройка сохранена на колонке.":"Колонка не сохранила изменение.",!after.last_result?.saved);
       if(!document.activeElement?.matches("input,select")) await render();
     } else if(state.tab==="overview"&&before?.updated_at!==after?.updated_at) await render();

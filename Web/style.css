@@ -47,7 +47,13 @@ small, .muted { color: var(--muted); }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 15px; padding: 24px; min-width: 0; }
 .card > h2 { margin-bottom: 17px; }
 .overview { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; align-items: start; }
-.voice-grid { display: grid; grid-template-columns: minmax(0,1.1fr) minmax(0,1fr); gap: 16px; align-items: start; }
+.voice-grid { display: grid; grid-template-columns: minmax(0,.9fr) minmax(0,1.3fr); grid-template-areas: "status chat" "profile chat"; grid-template-rows: auto 1fr; gap: 16px; align-items: start; }
+#voice-overview { grid-area: status; }
+#voice-profile { grid-area: profile; }
+#voice-journal { grid-area: chat; }
+#voice-overview .metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+#voice-overview .metric:last-child { grid-column: 1/-1; }
+#voice-overview .metric:last-child strong { font-size: clamp(18px,2vw,24px); }
 .card > .metrics { margin: 14px 0 20px; }
 .hero { display: flex; justify-content: space-between; align-items: center; gap: 18px; grid-column: 1/-1; }
 .hero-display { flex: 0 0 86px; height: 86px; border-radius: 50%; background: #273f38; display: grid; place-items: center; box-shadow: inset 0 0 0 6px #dce5d8; }
@@ -83,6 +89,15 @@ small, .muted { color: var(--muted); }
 .empty { padding: 45px 27px; text-align: center; color: var(--muted); }
 .empty h2 { color: #242a2c; }
 .empty p { max-width: 410px; margin: 9px auto 20px; }
+.firmware-status { display: flex; color: #242a2c; font-size: 17px; margin-bottom: 15px; }
+.firmware-meter { display: flex; gap: 12px; align-items: center; margin: 15px 0 22px; }
+.firmware-progress { accent-color: var(--accent); height: 12px; width: 100%; }
+.firmware-meter strong { font-size: 21px; font-variant-numeric: tabular-nums; min-width: 52px; text-align: right; }
+.firmware-form { display: grid; gap: 15px; margin-top: 17px; max-width: 540px; }
+.firmware-form .primary { justify-self: start; max-width: 100%; }
+.firmware-picker { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; min-width: 0; }
+.firmware-picker small { width: 100%; font-size: 14px; color: #242a2c; font-weight: 600; }
+.firmware-picker span { font-size: 14px; overflow-wrap: anywhere; min-width: 0; }
 input, select { min-width: 0; max-width: 100%; width: 100%; color: #27362d; border: 1px solid #d5ded6; border-radius: 8px; padding: 11px 12px; background: #fff; }
 label { font-size: 14px; font-weight: 600; display: grid; gap: 7px; }
 .voice-grid .setting-row { flex-direction: column; align-items: stretch; gap: 12px; }
@@ -120,20 +135,34 @@ dialog h2 { margin-bottom: 12px; }
 dialog p { color: var(--muted); margin-bottom: 20px; }
 dialog label { margin-bottom: 12px; }
 .dialog-actions { display: flex; gap: 9px; justify-content: flex-end; margin-top: 20px; }
-.log-list { display: grid; gap: 8px; }
 .log-item { border: 1px solid #e6ebe4; border-radius: 10px; padding: 13px 15px; }
-.log-item summary { display: flex; gap: 10px; justify-content: space-between; cursor: pointer; font-size: 14px; }
-.log-item summary::before { content: "›"; color: var(--muted); font-size: 17px; }
-.log-item summary strong { flex: 1; }
-.log-item pre { white-space: pre-wrap; overflow-wrap: anywhere; font: 12px/1.5 Consolas, monospace; color: #4b5851; }
-.log-item audio { width: 100%; }
-.chip { background: #eaf0e8; color: #4e6755; font-size: 12px; padding: 5px 9px; border-radius: 7px; }
-.chip.error { background: var(--red-soft); color: var(--red); }
+.voice-chat { max-height: min(660px,max(260px,calc(100vh - 320px))); overflow-y: auto; overflow-anchor: none; overscroll-behavior: contain; scrollbar-gutter: stable; min-width: 0; padding: 0 6px 6px 0; }
+.voice-chat:focus-visible { outline: 2px solid #619d80; outline-offset: 3px; border-radius: 6px; }
+.chat-turn { display: grid; grid-template-columns: minmax(0,1fr); align-items: start; gap: 8px; min-width: 0; }
+.chat-turn.chat-fragment { visibility: hidden; }
+.chat-turn + .chat-turn { margin-top: 20px; }
+.chat-time { text-align: center; font-size: 11px; color: var(--muted); }
+.chat-bubble { width: fit-content; max-width: 90%; min-width: 0; padding: 9px 12px; border-radius: 14px; overflow-wrap: anywhere; }
+.chat-user { justify-self: end; background: var(--accent-soft); border-bottom-right-radius: 4px; }
+.chat-reply { justify-self: start; background: #eff2ee; border-bottom-left-radius: 4px; }
+.chat-speaker { display: block; font-size: 11px; font-weight: 650; color: #4f6257; margin-bottom: 4px; overflow-wrap: anywhere; }
+.chat-message { font-size: 14px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-user.has-recording { width: min(90%,320px); }
+.chat-recording { display: grid; gap: 4px; margin-top: 9px; min-width: 0; }
+.chat-recording small { font-size: 11px; }
+.chat-recording audio { width: 100%; min-width: 0; height: 36px; }
+.chat-note { justify-self: center; color: var(--muted); text-align: center; font-size: 12px; overflow-wrap: anywhere; }
+.chat-note.error { color: var(--red); }
+.chat-details { min-width: 0; font-size: 12px; color: var(--muted); }
+.chat-details summary { width: max-content; max-width: 100%; cursor: pointer; padding: 4px 0; overflow-wrap: anywhere; }
+.chat-details summary:focus-visible { outline: 2px solid #619d80; outline-offset: 2px; }
+.chat-details pre { margin: 4px 0 0; padding: 10px; max-height: 260px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #f6f7f5; border: 1px solid var(--border); border-radius: 8px; font: 11px/1.5 Consolas, monospace; color: #4b5851; }
 @media (max-width: 850px) {
   .workspace { grid-template-columns: 195px minmax(0,1fr); }
   .sidebar { padding: 24px 12px; }
   .main { padding: 28px 22px 45px; }
   .overview, .voice-grid { grid-template-columns: 1fr; }
+  .voice-grid { grid-template-areas: "status" "chat" "profile"; grid-template-rows: auto; }
   .card { padding: 19px; }
 }
 @media (max-width: 640px) {
@@ -154,6 +183,7 @@ dialog label { margin-bottom: 12px; }
   .tabs { margin-bottom: 18px; flex-wrap: wrap; overflow: visible; }
   .tab { padding: 10px 12px; }
   .card { padding: 17px; border-radius: 12px; }
+  .voice-chat { max-height: 58vh; }
   .hero-display { flex-basis: 65px; height: 65px; }
   .hero-display .pet-icon { transform: scale(1.25); }
   .setting-controls { width: 100%; }

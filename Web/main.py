@@ -14,6 +14,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ESP32" / "tools"))
 from remote_settings import Accounts, RequestError, fail, json_object, validate_origin
+from remote_firmware import FirmwareError, MAX_IMAGE
 from https_server import BoundedHttpServer
 from store import PortalStore, SESSION_SECONDS
 from services import Services, ServiceError, read_json
@@ -114,6 +115,22 @@ class Handler(BaseHTTPRequestHandler):
             fail(400, "bad_fields")
         return value
 
+    def firmware_body(self):
+        sizes = self.headers.get_all("Content-Length", [])
+        if (len(sizes) != 1 or not re.fullmatch(r"[0-9]{1,8}", sizes[0]) or
+                self.headers.get_all("Transfer-Encoding")):
+            fail(400, "bad_length")
+        count = int(sizes[0])
+        if not 0 < count <= MAX_IMAGE:
+            fail(413, "body_size")
+        if (len(self.headers.get_all("Content-Type", [])) != 1 or
+                self.headers.get_content_type() != "application/octet-stream"):
+            fail(415, "bad_firmware")
+        image = self.rfile.read(count)
+        if len(image) != count:
+            fail(400, "bad_length")
+        return image
+
     def throttle(self, action, maximum, seconds):
         # Nginx заменяет X-Real-IP собственным $remote_addr; прямой listener недоступен извне.
         peer = self.headers.get("X-Real-IP", self.client_address[0])
@@ -187,7 +204,7 @@ class Handler(BaseHTTPRequestHandler):
             devices = self.server.devices if admin else [session["device"]] if session["device"] in self.server.devices else []
             bindings = store.bindings() if admin else None
             return self.send_data(200, [self.device_view(device, bindings) for device in devices])
-        match = re.fullmatch(r"/devices/([A-Za-z0-9_-]{1,36})/(settings|weather-search|voice|music|music-disconnect|diagnostics|unbind|voice-preset|audio/([1-9][0-9]{0,15}))", route)
+        match = re.fullmatch(r"/devices/([A-Za-z0-9_-]{1,36})/(settings|weather-search|voice|music|music-disconnect|diagnostics|firmware|unbind|voice-preset|audio/([1-9][0-9]{0,15}))", route)
         if not match:
             fail(404, "not_found")
         device, action, event = match.groups()
@@ -202,6 +219,11 @@ class Handler(BaseHTTPRequestHandler):
             self.throttle("weather", 20, 60)
             return self.send_data(200, search_places(**self.body({"query", "country"})))
         self.require_role(session, "admin")
+        if action == "firmware":
+            if post:
+                self.throttle("firmware", 6, 60)
+                store.firmware.queue(device, self.firmware_body())
+            return self.send_data(202 if post else 200, store.firmware.view(device))
         if action == "unbind" and post:
             self.body(set())
             store.unbind(device)
@@ -211,6 +233,8 @@ class Handler(BaseHTTPRequestHandler):
             data = services.voice(device)
             data["job"] = store.voice_job(device)
             return self.send_data(200, data)
+        if action == "voice-preset" and not post:
+            return self.send_data(200, {"job": store.voice_job(device)})
         if action == "voice-preset" and post:
             preset = self.body({"preset"})["preset"]
             options = services.profiles.get(device, {}).get("voice_presets", [])
@@ -239,7 +263,7 @@ class Handler(BaseHTTPRequestHandler):
     def handle_api(self, post):
         try:
             self.dispatch(post)
-        except RequestError as error:
+        except (RequestError, FirmwareError) as error:
             self.send_data(error.status, {"error": error.code})
         except (OSError, ValueError, TypeError):
             self.send_data(503, {"error": "unavailable"})

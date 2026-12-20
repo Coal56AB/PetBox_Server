@@ -548,6 +548,15 @@ class TranscriptionApi:
             connection.close()
 
     def recognize(self, wav):
+        # Цифровая тишина и постоянный уровень не содержат речи. Whisper может достроить их до фразы.
+        try:
+            with wave.open(io.BytesIO(wav), "rb") as sound:
+                samples = array("h")
+                samples.frombytes(sound.readframes(sound.getnframes()))
+        except (EOFError, wave.Error, ValueError):
+            raise RequestError(400, "invalid_audio") from None
+        if not samples or min(samples) == max(samples):
+            return ""
         boundary = secrets.token_hex(16)
         payload = bytearray()
         for name, value in (("model", self.stt_model), ("language", "ru"), ("response_format", "json")):

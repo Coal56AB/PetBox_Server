@@ -149,6 +149,27 @@ class VoiceHistoryCheck(unittest.TestCase):
         self.assertFalse(any(item["question"].startswith(("Запись 10 ", "Запись 11 ")) for item in recalled))
         self.assertLessEqual(len(json.dumps(recalled, ensure_ascii=False)), MEMORY_PROMPT_CHARS)
 
+    def test_short_name_migration_and_implicit_followup(self):
+        memory = VoiceHistory(self.path)
+        memory.remember_exchange("luna", "old", "Кота зовут Лев", "У него синий ошейник")
+        memory.remember_exchange("musya", "old", "Кота зовут Лев", "У него красный ошейник")
+        for number in range(12):
+            memory.remember_exchange("luna", "other", f"Расскажи о погоде {number}", "Запомнила")
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.execute("UPDATE voice_memory SET search_terms='кот зову него сини ошей' WHERE token='old'")
+        memory = VoiceHistory(self.path)
+        for question, history in (("Помнишь Лев?", ()), ("И что дальше?", (("Расскажи про Лев", "Конечно"),))):
+            recalled = memory.recall("luna", "new", question, history)
+            self.assertIn("У него синий ошейник", [item.get("answer") for item in recalled])
+            self.assertNotIn("У него красный ошейник", [item.get("answer") for item in recalled])
+
+    def test_current_session_only_excludes_actual_prompt_turns(self):
+        memory = VoiceHistory(self.path)
+        memory.remember_exchange("luna", "same", "Кота зовут Лев", "Запомнила")
+        memory.remember_exchange("luna", "same", "Погода", "Тепло")
+        recalled = memory.recall("luna", "same", "Лев", (("Погода", "Тепло"),))
+        self.assertEqual(recalled, [{"question": "Кота зовут Лев", "answer": "Запомнила"}])
+
     @patch("voice_history.MEMORY_IDLE_SECONDS", .04)
     @patch("voice_history.MEMORY_RETRY_SECONDS", .04)
     @patch("voice_history.MEMORY_RECENT_RAW", 2)

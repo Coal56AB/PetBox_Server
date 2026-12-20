@@ -852,10 +852,10 @@ class Conversations:
         self.pcm_replies = OrderedDict()
         self.music_library_offsets = OrderedDict()
 
-    def recall(self, token, text):
+    def recall(self, token, text, history=None):
         if self.history_store is not None and self.memory_scope is not None and token is not None:
             try:
-                return self.history_store.recall(self.memory_scope, token, text)
+                return self.history_store.recall(self.memory_scope, token, text, history)
             except sqlite3.Error as error:
                 print(f"Чтение памяти голоса: {error}", file=sys.stderr)
         return []
@@ -1057,6 +1057,17 @@ def generate_answer(endpoint, model, text, *args, reserve=None, **options):
         return model_answer(endpoint, model, text, *args, **options)
 
 
+def prompt_history(history):
+    first = len(history)
+    remaining = CONVERSATION_PROMPT_CHARS
+    for previous_text, previous_answer in reversed(history):
+        remaining -= len(previous_text) + len(previous_answer)
+        if remaining < 0:
+            break
+        first -= 1
+    return history[first:]
+
+
 def model_answer(endpoint, model, text, history=(), trace=None, facts=None, catalog=None, *, cloud=None, llm=None,
                     name="esp", gender="female", plan=False, background=False, music_spelling=None, read_library=False,
                     music_planner=False, deadline=None, stream=None, action_confirmation=False):
@@ -1148,14 +1159,7 @@ def model_answer(endpoint, model, text, history=(), trace=None, facts=None, cata
     messages = [
         {"role": "system", "content": instructions},
     ]
-    first = len(history)
-    remaining = CONVERSATION_PROMPT_CHARS
-    for previous_text, previous_answer in reversed(history):
-        remaining -= len(previous_text) + len(previous_answer)
-        if remaining < 0:
-            break
-        first -= 1
-    for previous_text, previous_answer in history[first:]:
+    for previous_text, previous_answer in prompt_history(history):
         messages.extend((
             {"role": "user", "content": previous_text},
             {"role": "assistant", "content": previous_answer},
@@ -1696,9 +1700,11 @@ class SpeechHandler(BaseHTTPRequestHandler):
         token = self.state_conversation or conversation
         if token is not None:
             self.server.conversations.pcm_replies.pop(token, None)
-        supported = (self.headers.get_all("X-PetBox-Reply") == ["pcm16"] and
-                     self.headers.get_all("X-PetBox-Action-Reply") == ["pcm16"] and
-                     self.headers.get_all(VOICE_MODE_HEADER) != ["music"] and len(wire) <= ANSWER_MAX_BYTES)
+        background = self.headers.get_all(VOICE_MODE_HEADER) == ["music"]
+        capability = self.headers.get_all("X-PetBox-Action-Reply")
+        supported = len(wire) <= ANSWER_MAX_BYTES and (
+            (background and capability == ["wav"]) or
+            (not background and capability == ["pcm16"] and self.headers.get_all(REPLY_HEADER) == ["pcm16"]))
         piper = getattr(self.server, "piper", None)
         if supported and piper is not None:
             action = redact_music_command(command)
@@ -1724,8 +1730,10 @@ class SpeechHandler(BaseHTTPRequestHandler):
                     pcm = sound.readframes(frames)
                     if len(pcm) != frames * 2:
                         raise ValueError("incomplete_action_audio")
-                self.trace_update(output="pcm16", spoken_answer=spoken)
-                self.reply(pcm, REPLY_PCM_MEDIA, kind, b"ACTION " + wire, **({"conversation": conversation} if conversation else {}))
+                media = "audio/wav" if background else REPLY_PCM_MEDIA
+                self.trace_update(output="wav" if background else "pcm16", spoken_answer=spoken)
+                self.reply(pcm_wav(pcm) if background else pcm, media, kind, b"ACTION " + wire,
+                           **({"conversation": conversation} if conversation else {}))
                 return
             except (RequestError, OSError, RuntimeError, TypeError, ValueError, wave.Error, EOFError):
                 pass
@@ -2066,7 +2074,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
                 self.reply(payload, "text/plain; charset=utf-8", "message")
             else:
                 self.trace_update(route="command", answer=command, output="command")
-                self.reply(command.encode("utf-8"), "text/plain; charset=utf-8", "message")
+                self.reply_action(command, "message")
             return
         if not transcript:
             fail(422, "speech_not_recognized")
@@ -2250,7 +2258,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
                                  (not music_request or MEMORY_QUESTION.search(normalized)))
             recent = []
             if remember_exchange:
-                recent = self.server.conversations.recall(token, transcript)
+                recent = self.server.conversations.recall(token, transcript, prompt_history(history))
                 if recent:
                     facts = dict(facts or {}, recent_conversations=recent)
             if music_context and (lookup is None or not (can_find or music_planner)) and music_context.get("find"):

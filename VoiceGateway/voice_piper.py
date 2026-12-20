@@ -8,6 +8,7 @@ from pathlib import Path
 import sys
 from threading import Lock
 import wave
+from voice_reply import AudioTooLong
 
 
 RATE = 16000
@@ -71,7 +72,7 @@ class PiperSynthesizer:
                     pcm.extend(bytes(2 * (rate * 13 // 100)))
                 pcm.extend(chunk.audio_int16_bytes)
                 if len(pcm) > rate * 2 * MAX_SECONDS:
-                    raise ValueError("Ответ Piper длиннее 60 секунд")
+                    raise AudioTooLong("Ответ Piper длиннее 60 секунд")
 
         data = resample(pcm, rate, self.np)
         if not any(data):
@@ -98,7 +99,7 @@ class PiperSynthesizer:
                     data = bytes(2 * (RATE * 13 // 100)) + data
                 total += len(data)
                 if total > RATE * 2 * MAX_SECONDS:
-                    raise ValueError("Ответ Piper длиннее 60 секунд")
+                    raise AudioTooLong("Ответ Piper длиннее 60 секунд")
                 yield data
 
 

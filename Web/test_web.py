@@ -72,7 +72,8 @@ class Browser:
         try:
             connection.request("POST" if body is not None else "GET", "/web/api" + endpoint, body, headers)
             response = connection.getresponse()
-            result = json.loads(response.read())
+            payload = response.read()
+            result = payload if response.getheader("Content-Type") == "audio/wav" else json.loads(payload)
             if response.getheader("Set-Cookie"):
                 cookie = response.getheader("Set-Cookie")
                 assert "Secure" in cookie and "HttpOnly" in cookie and "SameSite=Strict" in cookie
@@ -151,6 +152,39 @@ class WebTest(unittest.TestCase):
         self.assertEqual(self.owner.call("/devices/luna/settings")[0],404)
         self.assertEqual(self.admin.call("/logout",{})[0],200)
         self.assertEqual(self.admin.call("/devices")[0],401)
+
+    def test_interaction_device_access(self):
+        interactions = self.server.services.interactions
+        interactions.overview = lambda device, login: {"device":device,"login":login}
+        interactions.chat = lambda device, login, text, name=None, gender=None, **options: {"answer":text,"device":device,"name":name}
+        interactions.voice_chat = lambda device, login, audio, name=None, gender=None, **options: {"question":"voice","answer":str(len(audio)),"audio":None}
+        interactions.message = lambda device, text: {"id":"example","device":device}
+        interactions.cancel_partner = lambda device, login: {"cancelled":True}
+        interactions.history = lambda device, before, limit: {"messages":[{"id":"test","outgoing":True}],"previous_cursor":None}
+        interactions.partner_audio = lambda device, identifier: b"test-wav"
+        self.register(self.owner, "owner")
+        self.owner.call("/pair", {"code":"ABCD-EFGH-JKMN"})
+        self.assertEqual(self.owner.call("/devices/luna/interaction"),(200,{"device":"luna","login":"owner"}))
+        self.assertEqual(self.owner.call("/devices/luna/chat",{"text":"hello"},csrf=False)[0],403)
+        self.assertEqual(self.owner.call("/devices/luna/chat",{"text":"hello"})[1]["answer"],"hello")
+        self.assertEqual(self.owner.call("/devices/luna/chat-voice",{"audio":"A"*200_000},csrf=False)[0],403)
+        self.assertEqual(self.owner.call("/devices/luna/chat-voice",{"audio":"A"*200_000})[1]["answer"],"200000")
+        self.assertEqual(self.owner.call("/devices/luna/chat-voice",{"audio":"A"*650_001})[0],413)
+        self.assertEqual(self.owner.call("/devices/luna/message",{"text":"hello"})[0],200)
+        self.assertEqual(self.owner.call("/devices/luna/chat-cancel",{},csrf=False)[0],403)
+        self.assertEqual(self.owner.call("/devices/luna/chat-cancel",{}),(200,{"cancelled":True}))
+        self.assertEqual(self.owner.call("/devices/luna/messages?before=15&limit=1")[0],200)
+        self.assertEqual(self.owner.call("/devices/luna/messages?before=bad")[0],400)
+        self.assertEqual(self.owner.call("/devices/luna/message-audio/test"),(200,b"test-wav"))
+        self.assertEqual(self.owner.call("/devices/musya/interaction")[0],404)
+        self.assertEqual(self.owner.call("/devices/musya/chat",{"text":"hello"})[0],404)
+        self.assertEqual(self.owner.call("/devices/musya/chat-voice",{"audio":"hello"})[0],404)
+        self.assertEqual(self.owner.call("/devices/musya/message",{"text":"hello"})[0],404)
+        self.assertEqual(self.owner.call("/devices/musya/messages")[0],404)
+        self.assertEqual(self.owner.call("/devices/musya/chat-cancel",{})[0],404)
+        self.assertEqual(self.owner.call("/devices/musya/message-audio/test")[0],404)
+        self.admin.call("/login", {"login":"admin","password":ADMIN_PASSWORD})
+        self.assertEqual(self.admin.call("/devices/musya/interaction"),(200,{"device":"musya","login":"admin"}))
 
     def test_expired_pair_and_invalid_password(self):
         self.register(self.owner,"owner")
@@ -325,6 +359,16 @@ class WebTest(unittest.TestCase):
         self.store.replace_password("owner", RESET_PASSWORD)
         self.assertEqual(old.call("/session")[0],401)
         self.assertEqual(self.owner.call("/session")[0],401)
+
+    def test_password_minimum_eight_characters(self):
+        short = "x" * 7
+        initial = "x" * 8
+        replacement = "y" * 8
+        self.assertEqual(self.owner.call("/register", {"login": "owner", "password": short})[0], 400)
+        self.assertEqual(self.owner.call("/register", {"login": "owner", "password": initial})[0], 200)
+        self.assertEqual(self.owner.call("/password", {"current": initial, "password": short})[0], 400)
+        self.assertEqual(self.owner.call("/password", {"current": initial, "password": replacement})[0], 200)
+        self.assertEqual(Browser(self.server.server_port).call("/login", {"login": "owner", "password": replacement})[0], 200)
 
     def test_weather_search_and_never_sleep(self):
         self.store.publish("luna", dict(VALUES, weather_place=None), None, False)

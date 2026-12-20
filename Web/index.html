@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light">
   <title>PetBox</title>
   <link rel="stylesheet" href="/web/style.css">
+  <script defer src="/web/voice.js"></script>
   <script defer src="/web/app.js"></script>
 </head>
 <body>
@@ -16,7 +17,7 @@
       <p class="muted" id="auth-description">Управляйте своей колонкой с любого устройства.</p>
       <form id="auth-form">
         <label>Логин<input name="login" required minlength="3" maxlength="48" autocomplete="username" pattern="[A-Za-z0-9._\-]+"></label>
-        <label>Пароль<input name="password" type="password" required minlength="10" maxlength="128" autocomplete="current-password"></label>
+        <label>Пароль<input name="password" type="password" required minlength="8" maxlength="128" autocomplete="current-password"></label>
         <div id="auth-error" class="notice error" role="alert" hidden></div>
         <button class="primary" type="submit" id="auth-submit">Войти</button>
       </form>
@@ -67,12 +68,22 @@
     <form id="password-form">
       <h2>Сменить пароль</h2>
       <p>Другие сеансы этого аккаунта будут завершены.</p>
-      <label>Текущий пароль<input name="current" type="password" required autocomplete="current-password" minlength="10" maxlength="128"></label>
-      <label>Новый пароль<input name="password" type="password" required autocomplete="new-password" minlength="10" maxlength="128"></label>
-      <label>Повторите пароль<input name="repeat" type="password" required autocomplete="new-password" minlength="10" maxlength="128"></label>
+      <label>Текущий пароль<input name="current" type="password" required autocomplete="current-password" minlength="8" maxlength="128"></label>
+      <label>Новый пароль<input name="password" type="password" required autocomplete="new-password" minlength="8" maxlength="128"></label>
+      <label>Повторите пароль<input name="repeat" type="password" required autocomplete="new-password" minlength="8" maxlength="128"></label>
       <div id="password-error" class="notice error" role="alert" hidden></div>
       <div class="dialog-actions"><button type="button" class="secondary" id="password-cancel">Отмена</button><button type="submit" class="primary">Сменить</button></div>
     </form>
+  </dialog>
+  <dialog id="link-dialog" aria-labelledby="link-title">
+    <h2 id="link-title">Сохраните ссылку</h2>
+    <p>Добавьте страницу в закладки или скопируйте адрес. Он понадобится для управления колонкой с другого устройства.</p>
+    <label>Адрес портала<input id="portal-link" type="text" readonly spellcheck="false"></label>
+    <div id="link-notice" class="notice" role="status" hidden></div>
+    <div class="dialog-actions">
+      <button type="button" class="secondary" id="link-close">Закрыть</button>
+      <button type="button" class="primary" id="link-copy">Скопировать ссылку</button>
+    </div>
   </dialog>
 </body>
 </html>

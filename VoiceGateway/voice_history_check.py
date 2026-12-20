@@ -41,6 +41,18 @@ class VoiceHistoryCheck(unittest.TestCase):
         with patch("voice_history.time.time", return_value=180):
             self.assertEqual(VoiceHistory(self.path).load("first"), ())
 
+    def test_web_history_survives_expiry_of_short_dialogue_and_keeps_context_bounded(self):
+        history = VoiceHistory(self.path, ttl_seconds=60)
+        turns = tuple((f"Вопрос {index}", "Ответ") for index in range(70))
+        with patch("voice_history.time.time", return_value=100):
+            history.save("web", turns, web=True)
+            history.save("device", turns)
+        with patch("voice_history.time.time", return_value=100 + 2 * 86400):
+            restarted = VoiceHistory(self.path)
+            self.assertEqual(restarted.load("web", web=True), turns[-64:])
+            self.assertEqual(restarted.load("web"), turns[-12:])
+            self.assertEqual(restarted.load("device"), ())
+
     def test_memory_selects_recent_and_related_details_after_restart(self):
         memory = VoiceHistory(self.path)
         with patch("voice_history.time.time", return_value=100):

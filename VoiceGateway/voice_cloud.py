@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 import petbox_shared  # Настраивает импорт общих модулей PetBox.
 from Messages.message_server import RequestError, WAV_FRAMES, WAV_RATE
+from voice_reply import AudioTooLong
 from voice_asr import (FAST_SPEECH_SAMPLES, FRAME_BYTES, LONG_CANDIDATE_SAMPLES, LONG_SENTENCE_WORDS, PREPARE_WAIT_SECONDS,
                        PreparationJob, PreparedSpeech)
 
@@ -539,6 +540,8 @@ class TranscriptionApi:
                     if not chunk:
                         return bytes(data)
                     data.extend(chunk)
+                if endpoint == "/v1/audio/speech":
+                    raise AudioTooLong("Ответ облачного синтеза длиннее лимита")
                 raise RequestError(502, error)
         except TimeoutError:
             raise RequestError(504, error) from None

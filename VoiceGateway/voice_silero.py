@@ -7,6 +7,7 @@ from threading import Lock
 import wave
 
 from voice_piper import MAX_SECONDS, RATE, resample
+from voice_reply import AudioTooLong
 
 
 SILERO_RATE = 24000
@@ -80,8 +81,10 @@ class SileroSynthesizer:
         with self.lock, self.torch.inference_mode():
             audio = self.model.apply_tts(**speech, speaker="eugene", sample_rate=SILERO_RATE)
             samples = audio.detach().cpu().numpy()
-        if samples.ndim != 1 or len(samples) > SILERO_RATE * MAX_SECONDS:
-            raise ValueError("Silero вернул неподдерживаемый формат или ответ длиннее 60 секунд")
+        if samples.ndim != 1:
+            raise ValueError("Silero вернул неподдерживаемый формат")
+        if len(samples) > SILERO_RATE * MAX_SECONDS:
+            raise AudioTooLong("Ответ Silero длиннее 60 секунд")
         if not len(samples) or not self.np.isfinite(samples).all():
             raise ValueError("Silero вернул некорректный звук")
         # Амплитуда ограничена диапазоном PCM16 без усиления тихих фрагментов.

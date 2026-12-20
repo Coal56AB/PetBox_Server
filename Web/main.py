@@ -11,6 +11,7 @@ import re
 import sys
 import threading
 import time
+from urllib.parse import parse_qs
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "ESP32" / "tools"))
 from remote_settings import Accounts, RequestError, fail, json_object, validate_origin
@@ -25,8 +26,10 @@ ROOT = Path(__file__).resolve().parent
 SESSION_COOKIE_NAME = "__Host-petbox-web"
 API = "/web/api"
 ASSETS = {"/": ("index.html", "text/html"), "/settings": ("index.html", "text/html"),
-          "/web/app.js": ("app.js", "text/javascript"), "/web/style.css": ("style.css", "text/css")}
+          "/web/app.js": ("app.js", "text/javascript"), "/web/style.css": ("style.css", "text/css"),
+          "/web/voice.js": ("voice.js", "text/javascript"), "/web/voice-capture.js": ("voice-capture.js", "text/javascript")}
 MAX_BODY = 8192
+MAX_VOICE_BODY = 650_000
 
 
 class Limits:
@@ -94,13 +97,13 @@ class Handler(BaseHTTPRequestHandler):
             if len(csrf) != 1 or not hmac.compare_digest(csrf[0], session["csrf"]):
                 fail(403, "csrf")
 
-    def body(self, fields):
+    def body(self, fields, maximum=MAX_BODY):
         sizes = self.headers.get_all("Content-Length", [])
-        if (len(sizes) != 1 or not re.fullmatch(r"[0-9]{1,5}", sizes[0]) or
+        if (len(sizes) != 1 or not re.fullmatch(r"[0-9]{1,6}", sizes[0]) or
                 self.headers.get_all("Transfer-Encoding")):
             fail(400, "bad_length")
         count = int(sizes[0])
-        if not 0 < count <= MAX_BODY:
+        if not 0 < count <= maximum:
             fail(413, "body_size")
         if self.headers.get_content_type() != "application/json" or len(self.headers.get_all("Content-Type", [])) != 1:
             fail(415, "json_required")
@@ -157,13 +160,15 @@ class Handler(BaseHTTPRequestHandler):
         return status
 
     def dispatch(self, post):
-        path = self.path
-        if not post and path in ASSETS:
+        path, query_mark, query = self.path.partition("?")
+        if not post and not query_mark and path in ASSETS:
             filename, kind = ASSETS[path]
             return self.send_data(200, (ROOT / filename).read_bytes(), kind)
         if not path.startswith(API + "/"):
             fail(404, "not_found")
         route = path[len(API):]
+        if query_mark and (post or not re.fullmatch(r"/devices/[A-Za-z0-9_-]{1,36}/messages", route)):
+            fail(404, "not_found")
         if post and route in ("/login", "/register"):
             self.browser_post()
             self.throttle("account", 12, 300)
@@ -204,10 +209,10 @@ class Handler(BaseHTTPRequestHandler):
             devices = self.server.devices if admin else [session["device"]] if session["device"] in self.server.devices else []
             bindings = store.bindings() if admin else None
             return self.send_data(200, [self.device_view(device, bindings) for device in devices])
-        match = re.fullmatch(r"/devices/([A-Za-z0-9_-]{1,36})/(settings|weather-search|voice|music|music-disconnect|diagnostics|firmware|unbind|voice-preset|audio/([1-9][0-9]{0,15}))", route)
+        match = re.fullmatch(r"/devices/([A-Za-z0-9_-]{1,36})/(settings|weather-search|interaction|chat|chat-voice|chat-cancel|message|messages|message-audio/([A-Za-z0-9_-]{1,36})|voice|music|music-disconnect|diagnostics|firmware|unbind|voice-preset|audio/([1-9][0-9]{0,15}))", route)
         if not match:
             fail(404, "not_found")
-        device, action, event = match.groups()
+        device, action, partner_audio, event = match.groups()
         self.device(session, device)
         if action == "settings":
             if post:
@@ -218,6 +223,43 @@ class Handler(BaseHTTPRequestHandler):
         if action == "weather-search" and post:
             self.throttle("weather", 20, 60)
             return self.send_data(200, search_places(**self.body({"query", "country"})))
+        if action == "interaction" and not post:
+            return self.send_data(200, self.server.services.interactions.overview(device, session["login"]))
+        if action == "chat-cancel" and post:
+            self.throttle("chat-cancel", 30, 60)
+            self.body(set())
+            return self.send_data(200, self.server.services.interactions.cancel_partner(device, session["login"]))
+        if action == "chat" and post:
+            self.throttle("chat", 20, 60)
+            snapshot = store.status(device)
+            profile = snapshot.get("values") or {}
+            return self.send_data(200, self.server.services.interactions.chat(device, session["login"],
+                self.body({"text"})["text"], name=profile.get("pet_name"), gender=profile.get("pet_gender"),
+                temperament=profile.get("temperament", 1), snapshot=snapshot))
+        if action == "chat-voice" and post:
+            self.throttle("chat-voice", 12, 60)
+            snapshot = store.status(device)
+            profile = snapshot.get("values") or {}
+            audio = self.body({"audio"}, maximum=MAX_VOICE_BODY)["audio"]
+            return self.send_data(200, self.server.services.interactions.voice_chat(device, session["login"],
+                audio, name=profile.get("pet_name"), gender=profile.get("pet_gender"),
+                temperament=profile.get("temperament", 1), snapshot=snapshot))
+        if action == "message" and post:
+            self.throttle("message", 20, 60)
+            return self.send_data(200, self.server.services.interactions.message(device, self.body({"text"})["text"]))
+        if action == "messages" and not post:
+            try:
+                options = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=2) if query else {}
+                before, limit = options.get("before", ["0"]), options.get("limit", ["20"])
+                if (set(options) - {"before", "limit"} or len(before) != 1 or len(limit) != 1 or
+                        not re.fullmatch(r"[0-9]{1,19}", before[0]) or not re.fullmatch(r"[0-9]{1,2}", limit[0]) or
+                        not 0 <= int(before[0]) <= (1 << 63) - 1 or not 1 <= int(limit[0]) <= 32):
+                    raise ValueError
+            except ValueError:
+                fail(400, "bad_page")
+            return self.send_data(200, self.server.services.interactions.history(device, int(before[0]), int(limit[0])))
+        if partner_audio and not post:
+            return self.send_data(200, self.server.services.interactions.partner_audio(device, partner_audio), "audio/wav")
         self.require_role(session, "admin")
         if action == "firmware":
             if post:
@@ -299,7 +341,14 @@ def configuration(path):
     labels = {key: {"label": profiles.get(key, {}).get("label", key)} for key in devices}
     if set(profiles) - set(devices):
         raise ValueError("Неизвестный профиль устройства")
-    return config, origin, labels, PortalStore(directory), Services(path.parent, profiles)
+    store = PortalStore(directory)
+    if config.get("settings_notify"):
+        from notifications import SettingsNotifier
+        notifier = SettingsNotifier(config["settings_notify"], path.parent)
+        if set(notifier.topics) != set(devices):
+            raise ValueError("Темы MQTT должны соответствовать устройствам портала")
+        store.notify_settings = notifier.notify
+    return config, origin, labels, store, Services(path.parent, profiles)
 
 
 def main():

@@ -209,7 +209,7 @@ def streamed_completion(response, sock, deadline, stream):
     """Обычный Chat Completions SSE, только текстовая часть delta."""
     total = text_bytes = 0
     lines, parts = [], []
-    model = None
+    model = finish_reason = None
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -256,13 +256,15 @@ def streamed_completion(response, sock, deadline, stream):
             # Озвучка и отправка уже принятой фразы не расходуют лимит ожидания API.
             deadline += time.monotonic() - started
         if choice.get("finish_reason") in ("stop", "length"):
+            finish_reason = choice["finish_reason"]
             break
         if choice.get("finish_reason") is not None:
             raise ValueError("stream_finish")
     answer = "".join(parts)
     if not answer.strip():
         raise ValueError("empty_completion")
-    return json.dumps({"model": model, "choices": [{"message": {"content": answer}}]}, ensure_ascii=False).encode()
+    return json.dumps({"model": model, "choices": [{"message": {"content": answer},
+                                                    "finish_reason": finish_reason}]}, ensure_ascii=False).encode()
 
 
 def request(endpoint, prompt, deadline, attempt, stream=None):

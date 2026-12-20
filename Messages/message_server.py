@@ -47,6 +47,7 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,36}")
 MESSAGE_PATH = re.compile(r"/messages/([A-Za-z0-9_-]{1,36})(?:/(audio|received))?")
 MESSAGE_BYTES = 512
 TEXT_BYTES = 96
+REACTION_TEXTS = {"Сердечко", "Обнимаю", "Цветок для тебя", "Целую 😘"}
 WAV_RATE = 16000
 WAV_FRAMES = WAV_RATE * 60
 WAV_BYTES = WAV_FRAMES * 2 + 1024
@@ -419,11 +420,13 @@ class Archive:
             return current, None, state
         return current, upload, None
 
-    def store(self, message, topic, revision=None):
+    def store(self, message, topic, revision=None, *, text_only=False, sender_topic=None):
         message_id, sender, peer = (message[key] for key in ("id", "sender_id", "recipient_id"))
         with self.message_locks[hash(message_id) % MESSAGE_LOCK_COUNT]:
             auto_source = encode(message) if message["type"] == "auto" else None
-            synthesize_text = bool(not message["audio_id"] and message["text"] and self.tts_command)
+            reaction = message["type"] == "wish" and message["text"] in REACTION_TEXTS
+            synthesize_text = bool(not text_only and not reaction and not message["audio_id"] and
+                                   message["text"] and self.tts_command)
             with self.database(snapshot=True) as db:
                 current, upload, existing = self.inspect_store(db, message, revision, auto_source, synthesize_text)
             if existing:
@@ -467,6 +470,8 @@ class Archive:
                              VALUES(?,?,?,?,?,?,?)""",
                            (message_id, sender, peer, payload, bool(prepared["audio_id"]), tts_source, auto_source))
                 db.execute("INSERT INTO outbox(topic,body) VALUES(?,?)", (topic, CHANGE_SIGNAL))
+                if sender_topic and sender_topic != topic:
+                    db.execute("INSERT INTO outbox(topic,body) VALUES(?,?)", (sender_topic, CHANGE_SIGNAL))
         return True, "server_saved"
 
     @staticmethod
@@ -507,12 +512,23 @@ class Archive:
         if {row["sender"], row["recipient"]} != {device, peer}:
             fail(404, "not_found")
 
-    def page(self, device, peer, after, limit):
+    def page(self, device, peer, after, limit, *, direction="received", before=0):
         with self.database(snapshot=True) as db:
             self.require_pair(db, device, peer)
+            if direction == "both":
+                rows = db.execute("""SELECT seq,body,received FROM messages
+                                     WHERE ((sender=? AND recipient=?) OR (sender=? AND recipient=?))
+                                     AND (?=0 OR seq<?) ORDER BY seq DESC LIMIT ?""",
+                                  (device, peer, peer, device, before, before, limit + 1)).fetchall()
+                previous = rows[limit - 1]["seq"] if len(rows) > limit else None
+                entries = [dict(json.loads(row["body"]), seq=row["seq"],
+                                state="device_saved" if row["received"] else "server_saved")
+                           for row in reversed(rows[:limit])]
+                return {"messages": entries, "previous_cursor": previous}
+            recipient, sender = (peer, device) if direction == "sent" else (device, peer)
             rows = db.execute("""SELECT seq,body FROM messages
                                  WHERE recipient = ? AND sender = ? AND seq > ? ORDER BY seq LIMIT ?""",
-                              (device, peer, after, limit)).fetchall()
+                              (recipient, sender, after, limit)).fetchall()
         return {"messages": [json.loads(row["body"]) for row in rows],
                 "next_cursor": rows[-1]["seq"] if rows else after}
 
@@ -669,17 +685,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def page(self, query, device, peer):
         try:
-            values = parse_qs(query, strict_parsing=True, max_num_fields=2) if query else {}
+            values = parse_qs(query, strict_parsing=True, keep_blank_values=True, max_num_fields=3) if query else {}
             after = values.get("after", ["0"])
+            before = values.get("before", ["0"])
             limit = values.get("limit", ["8"])
-            if any(key not in ("after", "limit") for key in values) or len(after) != 1 or len(limit) != 1:
+            direction = values.get("direction", ["received"])
+            if (any(key not in ("after", "before", "limit", "direction") for key in values) or
+                    any(len(value) != 1 for value in (after, before, limit, direction))):
                 raise ValueError
-            after, limit = int(after[0]), int(limit[0])
-            if not 0 <= after <= (1 << 63) - 1 or not 1 <= limit <= 32:
+            after, before, limit, direction = int(after[0]), int(before[0]), int(limit[0]), direction[0]
+            if (not 0 <= after <= (1 << 63) - 1 or not 0 <= before <= (1 << 63) - 1 or
+                    not 1 <= limit <= 32 or direction not in ("received", "sent", "both") or
+                    (direction == "both" and "after" in values) or (direction != "both" and "before" in values)):
                 raise ValueError
         except ValueError:
             fail(400, "invalid_page")
-        self.json(200, self.server.archive.page(device, peer, after, limit))
+        self.json(200, self.server.archive.page(device, peer, after, limit, direction=direction, before=before))
 
     def pair_update(self):
         try:
@@ -736,8 +757,12 @@ class Handler(BaseHTTPRequestHandler):
                 if method == "POST" and not target.query:
                     revision = self.pair_revision()
                     message = validate_metadata(self.body(MESSAGE_BYTES, "application/json"), device, peer)
+                    text_only = self.headers.get_all("X-PetBox-Text-Only", [])
+                    if text_only not in ([], ["1"]) or (text_only and message["audio_id"]):
+                        fail(400, "invalid_text_only")
                     topic = self.server.devices[peer]["inbox"]
-                    created, state = archive.store(message, topic, revision)
+                    created, state = archive.store(message, topic, revision, text_only=bool(text_only),
+                                                   sender_topic=settings["inbox"])
                     self.json(201 if created else 200, {"id": message["id"], "state": state})
                     return
 

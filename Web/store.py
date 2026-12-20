@@ -19,7 +19,7 @@ def digest(value):
 
 
 def valid_password(value):
-    return isinstance(value, str) and 10 <= len(value) <= 128 and len(value.encode("utf-8")) <= 512
+    return isinstance(value, str) and 8 <= len(value) <= 128 and len(value.encode("utf-8")) <= 512
 
 
 class PortalStore(SettingsStore):

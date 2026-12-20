@@ -21,6 +21,8 @@ RELATED_TURNS = 4
 RELATED_TOPICS = 4
 MEMORY_IDLE_SECONDS = 45
 MEMORY_RETRY_SECONDS = 300
+WEB_HISTORY_TURNS = 64
+WEB_HISTORY_BYTES = 700_000
 
 
 def compact(text, limit):
@@ -292,22 +294,28 @@ class VoiceHistory:
         if self.worker is not None:
             self.worker.close()
 
-    def load(self, token):
+    def load(self, token, *, web=False):
         with closing(sqlite3.connect(self.path)) as db:
             row = db.execute(
                 "SELECT turns FROM voice_history WHERE token = ? AND expires_at > ?",
                 (token, time.time()),
             ).fetchone()
-        return tuple(tuple(turn) for turn in json.loads(row[0])[-self.turns:]) if row else ()
+        turns = WEB_HISTORY_TURNS if web else self.turns
+        return tuple(tuple(turn) for turn in json.loads(row[0])[-turns:]) if row else ()
 
-    def save(self, token, history):
+    def save(self, token, history, *, web=False):
         now = time.time()
-        turns = json.dumps(history[-self.turns:], ensure_ascii=False)
+        selected = history[-(WEB_HISTORY_TURNS if web else self.turns):]
+        turns = json.dumps(selected, ensure_ascii=False)
+        # История веб-чата помещается в ограниченный ответ портала.
+        while web and len(selected) > 1 and len(turns.encode("utf-8")) > WEB_HISTORY_BYTES:
+            selected = selected[1:]
+            turns = json.dumps(selected, ensure_ascii=False)
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute("DELETE FROM voice_history WHERE expires_at <= ?", (now,))
             db.execute(
                 "INSERT OR REPLACE INTO voice_history (token, expires_at, turns) VALUES (?, ?, ?)",
-                (token, now + self.ttl_seconds, turns),
+                (token, now + (MEMORY_SECONDS if web else self.ttl_seconds), turns),
             )
             db.execute("""
                 DELETE FROM voice_history WHERE rowid IN (

@@ -5,12 +5,20 @@ import json
 import os
 from pathlib import Path
 import ssl
+import sys
 import time
 from urllib.parse import urlsplit
 
+server_root = str(Path(__file__).resolve().parents[1])
+if server_root not in sys.path:
+    sys.path.append(server_root)
+from local_https import LoopbackHTTPSConnection
 
 class ServiceError(Exception):
-    pass
+    def __init__(self, message, *, status=None, code=None):
+        super().__init__(message)
+        self.status = status
+        self.code = code
 
 
 def read_json(path):
@@ -18,30 +26,42 @@ def read_json(path):
         return json.load(file)
 
 
-def local_request(origin, path, *, token=None, ca=None, audio=False, body=None):
+def local_request(origin, path, *, token=None, ca=None, audio=False, body=None,
+                  username="petbox", timeout=3, headers=None, statuses=(200,), response_limit=None):
     parsed = urlsplit(origin)
-    if (parsed.scheme not in ("http", "https") or parsed.hostname not in ("127.0.0.1", "localhost") or
+    local_names = ("127.0.0.1", "localhost", "petbox-voice.internal", "petbox-messages.internal", "petbox-musya.internal")
+    if (parsed.scheme not in ("http", "https") or parsed.hostname not in local_names or
+            (parsed.scheme == "http" and parsed.hostname not in ("127.0.0.1", "localhost")) or
             parsed.path or parsed.query or parsed.fragment or parsed.username):
         raise ValueError("Ожидается локальный адрес службы")
-    headers = {}
+    headers = dict(headers or {})
     if token:
-        headers["Authorization"] = "Basic " + base64.b64encode(("petbox:" + token).encode()).decode("ascii")
+        headers["Authorization"] = "Basic " + base64.b64encode((username + ":" + token).encode()).decode("ascii")
     if body is not None:
         headers["Content-Type"] = "application/json"
         body = json.dumps(body).encode("utf-8")
-    connection = (http.client.HTTPSConnection(parsed.hostname, parsed.port, timeout=3,
+    connection = (LoopbackHTTPSConnection(parsed.hostname, parsed.port, timeout=timeout,
                   context=ssl.create_default_context(cafile=str(ca) if ca else None)) if parsed.scheme == "https"
-                  else http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=3))
+                  else http.client.HTTPConnection(parsed.hostname, parsed.port, timeout=timeout))
     try:
         connection.request("POST" if body is not None else "GET", path, body=body, headers=headers)
         response = connection.getresponse()
-        if response.status != 200:
-            raise ServiceError("upstream_" + str(response.status))
-        limit = 2_000_000 if audio else 1_000_000
+        if response.status not in statuses:
+            code = None
+            try:
+                error = json.loads(response.read(4096))
+                if isinstance(error, dict) and isinstance(error.get("error"), str):
+                    code = error["error"]
+            except ValueError:
+                pass
+            raise ServiceError("upstream_" + str(response.status), status=response.status, code=code)
+        limit = response_limit if response_limit is not None else (2_000_000 if audio else 1_000_000)
         data = response.read(limit + 1)
         if len(data) > limit:
             raise ServiceError("response_size")
         return data if audio else json.loads(data)
+    except TimeoutError:
+        raise ServiceError("timeout") from None
     except (OSError, http.client.HTTPException, ValueError):
         raise ServiceError("unavailable") from None
     finally:
@@ -84,8 +104,10 @@ def voice_configuration(path):
 
 class Services:
     def __init__(self, base, profiles):
+        from interactions import Interactions
         self.base = base
         self.profiles = profiles
+        self.interactions = Interactions(base, profiles)
 
     def voice(self, device):
         options = self.profiles.get(device, {})

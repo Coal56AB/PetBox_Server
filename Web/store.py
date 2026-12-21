@@ -131,7 +131,7 @@ class PortalStore(SettingsStore):
             owner = db.execute("SELECT login FROM web_bindings WHERE device=?", (row["device"],)).fetchone()
             if owner and owner["login"] != login:
                 fail(409, "device_owned")
-            db.execute("UPDATE pairing SET consumed=1 WHERE code_hash=?", (digest(code),))
+            self.confirm_pair(db, digest(code))
             # Старые анонимные сессии прекращают доступ при переходе устройства к аккаунту.
             db.execute("DELETE FROM browser_sessions WHERE device=?", (row["device"],))
             if not current:
@@ -143,6 +143,7 @@ class PortalStore(SettingsStore):
             db.execute("DELETE FROM web_bindings WHERE device=?", (device,))
             db.execute("DELETE FROM browser_sessions WHERE device=?", (device,))
             db.execute("UPDATE pairing SET consumed=1 WHERE device=?", (device,))
+            db.execute("DELETE FROM pairing_confirmations WHERE device=?", (device,))
 
     def bindings(self):
         with self.database() as db:

@@ -771,7 +771,8 @@ function renderSettings(d) {
   const pet=card("Питомец");
   if("pet_name" in d.values) {
     const i=el("input");i.value=d.values.pet_name;i.maxLength=12;i.setAttribute("aria-label","Имя питомца");i.disabled=!!d.pending;draftInput(d,"pet_name","name",i);
-    const b=button("Сохранить","primary",()=>changeSetting("pet_name",i.value.trim(),b));b.disabled=!!d.pending;
+    i.required=true;i.pattern="[А-Яа-яЁё]+(?: [А-Яа-яЁё]+)*";i.title="Русские буквы и пробелы между словами";
+    const b=button("Сохранить","primary",()=>{i.value=i.value.trim();if(i.reportValidity())changeSetting("pet_name",i.value,b);});b.disabled=!!d.pending;
     pet.append(markPending(settingRow("Имя","Имя для голосового обращения",i,b),d,"pet_name"));
   }
   pet.append(rangeSetting(d,"sleep","Сон через","Минуты бездействия",0,30,1,1," мин"),

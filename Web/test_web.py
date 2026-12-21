@@ -132,6 +132,18 @@ class WebTest(unittest.TestCase):
         self.assertEqual(other.call("/pair", {"code":"0123-4567-89AB"})[0], 409)
         self.assertEqual(self.owner.call("/pair", {"code":"PQRS-TVWX-YZ01"})[0], 409)
 
+    def test_pair_confirmation_is_shared_with_device_store(self):
+        code = "ABCD-EFGH-JKMN"
+        digest = hashlib.sha256(code.encode("ascii")).hexdigest()
+        device_store = SettingsStore(Path(self.temp.name))
+        self.assertFalse(device_store.pair_status("luna", digest))
+        self.register(self.owner, "owner1")
+        self.assertEqual(self.owner.call("/pair", {"code":code}), (200, {"device":"luna"}))
+        self.assertTrue(device_store.pair_status("luna", digest))
+        self.assertFalse(device_store.pair_status("musya", digest))
+        self.store.unbind("luna")
+        self.assertFalse(device_store.pair_status("luna", digest))
+
     def test_settings_and_admin(self):
         self.register(self.owner, "owner")
         self.owner.call("/pair", {"code":"ABCD-EFGH-JKMN"})

@@ -2894,6 +2894,22 @@ class SpeechHandler(BaseHTTPRequestHandler):
             except OSError:
                 pass
             return
+        if self.path == "/speech" and self.headers.get_content_type() == "application/vnd.petbox.tts":
+            self.close_connection = True
+            try:
+                try:
+                    text = self.body(512, "application/vnd.petbox.tts").decode("utf-8").strip()
+                    if not text:
+                        fail(400, "empty_tts")
+                    gender = "male" if single_header(self.headers, GENDER_HEADER) == "male" else "female"
+                    self.send_payload(200, self.synthesize_wav(text, gender), "audio/wav")
+                except UnicodeDecodeError:
+                    self.send_payload(400, b'{"error":"invalid_tts"}', "application/json")
+                except (RequestError, AudioTooLong):
+                    self.send_payload(503, b'{"error":"tts_failed"}', "application/json")
+            except OSError:
+                pass
+            return
         if self.path in ("/text", "/text-voice"):
             self.close_connection = True
             try:

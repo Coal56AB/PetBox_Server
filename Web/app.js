@@ -1,5 +1,24 @@
 "use strict";
 const $ = id => document.getElementById(id);
+// Тема интерфейса сохраняется в браузере.
+const themeStorage = "petbox-theme";
+const themeButtons = document.querySelectorAll(".theme-toggle");
+function applyTheme(theme) {
+  document.documentElement.dataset.theme = theme;
+  const label = theme === "dark" ? "Включить светлую тему" : "Включить тёмную тему";
+  for (const button of themeButtons) {
+    button.title = label;
+    button.setAttribute("aria-label", label);
+  }
+}
+let initialTheme = "light";
+try { if (localStorage.getItem(themeStorage) === "dark") initialTheme = "dark"; } catch {}
+applyTheme(initialTheme);
+for (const button of themeButtons) button.addEventListener("click", () => {
+  const theme = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
+  applyTheme(theme);
+  try { localStorage.setItem(themeStorage, theme); } catch {}
+});
 const state = {session:null, devices:[], selected:null, tab:"overview", register:false, code:new URLSearchParams(location.hash.slice(1)).get("pair"), revision:0, firmwareRevision:0, alarmEditing:new Map(), settingWatches:new Map(), settingPanels:new Map(), settingFeedback:new Map(), settingDrafts:new Map(), interactionCleanup:null, partnerRefresh:null, partnerCancels:new Map()};
 if (location.hash) history.replaceState(null,"",location.pathname);
 const errors = {

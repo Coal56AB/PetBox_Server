@@ -2882,6 +2882,20 @@ class SpeechHandler(BaseHTTPRequestHandler):
             fail(422, "no_speech")
         return transcript.strip(), wav
 
+    def recognize_name(self):
+        """Explicit first-run name input uses ASR only, with no conversation or actions."""
+        media = "application/vnd.petbox.name-wav"
+        wav = self.body(WAV_RATE * 2 * 10 + 1024, media)
+        if wav_duration(wav) > 10000:
+            fail(413, "phrase_too_long")
+        transcript = self.recognize_wav(wav)
+        if not isinstance(transcript, str):
+            fail(422, "invalid_name")
+        name = " ".join(transcript.strip().strip(".,!?;:—–").split())
+        if not re.fullmatch(r"[А-Яа-яЁё]+(?: [А-Яа-яЁё]+)*", name) or len(name) > 12:
+            fail(422, "invalid_name")
+        self.send_payload(200, ("NAME " + name).encode("utf-8"), "text/plain; charset=utf-8")
+
     def do_POST(self):
         expected = getattr(self.server, "device_auth", None)
         values = self.headers.get_all("Authorization", [])
@@ -2891,6 +2905,16 @@ class SpeechHandler(BaseHTTPRequestHandler):
             try:
                 self.send_payload(401, b'{"error":"device_auth_required"}', "application/json",
                                   (("WWW-Authenticate", 'Basic realm="PetBox Voice"'),))
+            except OSError:
+                pass
+            return
+        if self.path == "/speech" and self.headers.get_content_type() == "application/vnd.petbox.name-wav":
+            self.close_connection = True
+            try:
+                try:
+                    self.recognize_name()
+                except RequestError as error:
+                    self.send_payload(error.status, encode({"error": str(error)}), "application/json")
             except OSError:
                 pass
             return

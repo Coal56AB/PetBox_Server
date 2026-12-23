@@ -10,7 +10,7 @@ Python 3.10+ без дополнительных пакетов. Создайт�
 
 ```json
 {
-  "origin": "https://194-87-1-82.sslip.io",
+  "origin": "https://mypetbox.ru",
   "port": 9462,
   "data_dir": "/var/lib/petbox-settings",
   "devices": ["first", "second"],

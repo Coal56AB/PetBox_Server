@@ -1604,7 +1604,8 @@ class SentenceReply:
             if not self.budget.remaining:
                 raise AudioTooLong("phrase_does_not_fit")
             synthesis_started = time.monotonic()
-            chunks = self.piper.stream_pcm(spoken, self.gender)
+            chunks = self.piper.stream_pcm(spoken, self.gender,
+                                           **self.handler.synthesis_options(self.piper, self.gender))
             pcm = self.handler.timed("synthesis", collect_pcm, chunks, self.budget.remaining)
             part = self.budget.append(spoken, pcm)
             if not self.started:
@@ -1633,6 +1634,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
     trace = None
     recording_finished_at = None
     state_conversation = None
+    voice_temperament = 1
 
     def trace_update(self, **fields):
         if self.trace is not None:
@@ -1828,12 +1830,19 @@ class SpeechHandler(BaseHTTPRequestHandler):
         except (OSError, RuntimeError, TypeError, ValueError, KeyError, AttributeError):
             fail(503, "stt_failed")
 
+    def synthesis_options(self, piper, gender):
+        # Характер выбирает интонацию только в явно включённом эксперименте Silero.
+        if gender == "male" and getattr(piper, "expressive_temperament", False) is True:
+            return {"temperament": self.voice_temperament}
+        return {}
+
     def synthesize_wav(self, spoken, gender, *, long_reply=False):
         piper = getattr(self.server, "piper", None)
         cloud_tts = getattr(self.server, "cloud_tts", getattr(self.server, "cloud", None))
         if piper is not None:
             try:
-                return self.timed("synthesis", piper.synthesize, spoken, gender)
+                return self.timed("synthesis", piper.synthesize, spoken, gender,
+                                  **self.synthesis_options(piper, gender))
             except AudioTooLong:
                 raise
             except (OSError, RuntimeError, ValueError):
@@ -1978,7 +1987,8 @@ class SpeechHandler(BaseHTTPRequestHandler):
                 except (RequestError, OSError, RuntimeError, TypeError, ValueError):
                     pass
             try:
-                audio = self.timed("synthesis", piper.synthesize, spoken, gender)
+                audio = self.timed("synthesis", piper.synthesize, spoken, gender,
+                                   **self.synthesis_options(piper, gender))
                 with wave.open(io.BytesIO(audio), "rb") as sound:
                     frames = sound.getnframes()
                     if (sound.getnchannels(), sound.getsampwidth(), sound.getframerate()) != (1, 2, WAV_RATE) or not 0 < frames <= WAV_RATE * 6:
@@ -2156,6 +2166,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
                          "cloud": getattr(self.server, "cloud_llm", cloud),
                          "temperament": int(single_header(fact_headers, TEMPERAMENT_HEADER) or "1"),
                          "voice_seconds": 60 if pcm_reply and self.headers.get_all(REPLY_LIMIT_HEADER) == ["60"] else 20}
+        self.voice_temperament = model_options["temperament"]
         if llm is not None:
             model_options["llm"] = llm
         reserve = getattr(self.server, "llm_reserve", None)
@@ -2783,6 +2794,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
                 not isinstance(name, str) or not 0 < len(name) <= 24 or gender not in ("male", "female") or
                 type(temperament) is not int or temperament not in (0, 1, 2)):
             fail(400, "invalid_text_request")
+        self.voice_temperament = temperament
         try:
             name.encode("utf-8")
         except UnicodeError:
@@ -2897,6 +2909,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
         self.send_payload(200, ("NAME " + name).encode("utf-8"), "text/plain; charset=utf-8")
 
     def do_POST(self):
+        self.voice_temperament = 1
         expected = getattr(self.server, "device_auth", None)
         values = self.headers.get_all("Authorization", [])
         if expected is not None and (len(values) != 1 or
@@ -2922,6 +2935,11 @@ class SpeechHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             try:
                 try:
+                    temperament = self.headers.get_all(TEMPERAMENT_HEADER, ["1"])
+                    if temperament not in (["0"], ["1"], ["2"]):
+                        self.send_payload(400, b'{"error":"invalid_temperament"}', "application/json")
+                        return
+                    self.voice_temperament = int(temperament[0])
                     text = self.body(512, "application/vnd.petbox.tts").decode("utf-8").strip()
                     if not text:
                         fail(400, "empty_tts")
@@ -3176,7 +3194,7 @@ def main(path):
         if silero is not None:
             male = SileroSynthesizer(path.parent / silero["male"], threads=silero.get("threads", 1),
                                      rate=silero.get("rate", 1.0))
-            piper = GenderSynthesizer(piper, male)
+            piper = GenderSynthesizer(piper, male, expressive_temperament=silero.get("expressive_temperament", False))
     with VoiceServer((str(host), int(listen.get("port", 9443))), SpeechHandler) as server:
         server.tls = context
         server.device_auth = device_auth

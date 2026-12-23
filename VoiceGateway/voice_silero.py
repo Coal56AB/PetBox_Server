@@ -3,6 +3,7 @@
 from html import escape
 import io
 import re
+import warnings
 from threading import Lock
 import wave
 
@@ -13,6 +14,7 @@ from voice_reply import AudioTooLong
 SILERO_RATE = 24000
 TIME = re.compile(r"\b([01]\d|2[0-3]):([0-5]\d)\b")
 NUMBER = re.compile(r"[+-]?\d+(?:[.,]\d+)?%?")
+FOCUS_WORD = re.compile(r"\b[А-Яа-яЁё]{4,}\b")
 
 
 def normalize_numbers(text):
@@ -48,6 +50,28 @@ def normalize_numbers(text):
     return NUMBER.sub(number, TIME.sub(clock, text))
 
 
+def synthesis_input(text, rate, temperament=1):
+    # Обычный характер сохраняет исходную подачу, остальные используют интонацию модели.
+    pitch = ""
+    if temperament == 0:
+        text = re.sub(r"!+", ".", text.replace("*", ""))
+        pitch = ' pitch="-5%"'
+    elif temperament == 2:
+        # Умеренный фокус меняет интонацию без усиленной эмфазы и лишних пауз.
+        text = text.replace("*", "")
+        words = list(FOCUS_WORD.finditer(text))
+        if words:
+            word = words[-1]
+            text = text[:word.start()] + "*" + word[0] + "*" + text[word.end():]
+        pitch = ' pitch="+5%"'
+    if rate == 1.0 and not pitch:
+        return {"text": text}
+    speech = {"ssml_text": f'<speak><prosody rate="{round(rate * 100)}%"{pitch}>{escape(text, quote=False)}</prosody></speak>'}
+    if temperament == 2:
+        speech["intensity"] = 2
+    return speech
+
+
 class SileroSynthesizer:
     def __init__(self, model, threads=1, rate=1.0):
         import numpy as np
@@ -68,18 +92,19 @@ class SileroSynthesizer:
         # Первый проход подготавливает модель до начала приёма голосовых запросов.
         self.synthesize("Привет! Как дела?")
 
-    def stream_pcm(self, text, gender="male"):
+    def stream_pcm(self, text, gender="male", *, temperament=1):
         if gender != "male":
             raise ValueError("Silero настроен на мужской голос")
         text = normalize_numbers(text)
-        # SSML управляет длительностью фонем при синтезе и сохраняет высоту голоса.
-        if self.rate == 1.0:
-            speech = {"text": text}
-        else:
-            ssml = f'<speak><prosody rate="{round(self.rate * 100)}%">{escape(text, quote=False)}</prosody></speak>'
-            speech = {"ssml_text": ssml}
+        speech = synthesis_input(text, self.rate, temperament)
         with self.lock, self.torch.inference_mode():
-            audio = self.model.apply_tts(**speech, speaker="eugene", sample_rate=SILERO_RATE)
+            try:
+                audio = self.model.apply_tts(**speech, speaker="eugene", sample_rate=SILERO_RATE)
+            except (AssertionError, RuntimeError, ValueError):
+                if temperament == 1:
+                    raise
+                warnings.warn("Silero: обычная интонация после ошибки экспериментальной разметки")
+                audio = self.model.apply_tts(**synthesis_input(text, self.rate), speaker="eugene", sample_rate=SILERO_RATE)
             samples = audio.detach().cpu().numpy()
         if samples.ndim != 1:
             raise ValueError("Silero вернул неподдерживаемый формат")
@@ -94,11 +119,11 @@ class SileroSynthesizer:
             raise ValueError("Silero вернул пустой звук")
         yield data
 
-    def synthesize(self, text, gender="male"):
+    def synthesize(self, text, gender="male", *, temperament=1):
         output = io.BytesIO()
         with wave.open(output, "wb") as target:
             target.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
-            for data in self.stream_pcm(text, gender):
+            for data in self.stream_pcm(text, gender, temperament=temperament):
                 target.writeframes(data)
         return output.getvalue()
 
@@ -106,11 +131,18 @@ class SileroSynthesizer:
 class GenderSynthesizer:
     """Один интерфейс синтеза для двух выбранных движков."""
 
-    def __init__(self, female, male):
+    def __init__(self, female, male, *, expressive_temperament=False):
+        if type(expressive_temperament) is not bool:
+            raise ValueError("silero.expressive_temperament должен быть логическим значением")
         self.voices = {"female": female, "male": male}
+        self.expressive_temperament = expressive_temperament
 
-    def stream_pcm(self, text, gender="female"):
+    def stream_pcm(self, text, gender="female", *, temperament=1):
+        if gender == "male" and self.expressive_temperament:
+            return self.voices[gender].stream_pcm(text, gender, temperament=temperament)
         return self.voices[gender].stream_pcm(text, gender)
 
-    def synthesize(self, text, gender="female"):
+    def synthesize(self, text, gender="female", *, temperament=1):
+        if gender == "male" and self.expressive_temperament:
+            return self.voices[gender].synthesize(text, gender, temperament=temperament)
         return self.voices[gender].synthesize(text, gender)

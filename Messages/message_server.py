@@ -39,8 +39,10 @@ from urllib.parse import parse_qs, urlsplit
 
 if __package__:
     from .https_server import BoundedHttpServer
+    from .diagnostics_archive import DiagnosticsArchive, InvalidBatch, DIAGNOSTICS_BODY_BYTES, DIAGNOSTICS_MEDIA
 else:
     from https_server import BoundedHttpServer
+    from diagnostics_archive import DiagnosticsArchive, InvalidBatch, DIAGNOSTICS_BODY_BYTES, DIAGNOSTICS_MEDIA
 
 
 IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,36}")
@@ -233,6 +235,7 @@ class Archive:
         # Повторы одного ID выполняются по очереди без списка блокировок на все сообщения.
         self.message_locks = [threading.Lock() for _ in range(MESSAGE_LOCK_COUNT)]
         self.audio = path / "audio"
+        self.diagnostics = DiagnosticsArchive(path / "diagnostics")
         self.audio.mkdir(parents=True, exist_ok=True)
         self.path = path / "history.sqlite3"
         with self.database() as db:
@@ -741,6 +744,13 @@ class Handler(BaseHTTPRequestHandler):
             peer = settings["peer"]
             target = urlsplit(self.path)
             archive = self.server.archive
+            if target.path == "/diagnostics" and method == "POST" and not target.query:
+                try:
+                    archive.diagnostics.append(device, self.body(DIAGNOSTICS_BODY_BYTES, DIAGNOSTICS_MEDIA))
+                except InvalidBatch:
+                    fail(400, "invalid_diagnostics_batch")
+                self.json(200, {"stored": True})
+                return
             if target.path == "/pair" and not target.query:
                 if method == "GET":
                     self.json(200, archive.pair(device, peer))

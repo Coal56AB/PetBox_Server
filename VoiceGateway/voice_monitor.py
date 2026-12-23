@@ -15,6 +15,18 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def technical_trace(event):
+    # В постоянный журнал попадают только технические данные запроса.
+    fields = ("id", "time", "dialogue_entry", "route", "voice_mode", "request_bytes", "response_bytes",
+              "response_expected_bytes", "response_status", "output", "pcm_stream", "streamed_reply",
+              "interrupted", "interrupted_phase", "reply_ready_ms", "timings")
+    result = {key: event[key] for key in fields if key in event}
+    if "error" in event:
+        error = str(event["error"])
+        result["error"] = error if re.fullmatch(r"[a-z0-9_]{1,80}", error) else "other"
+    return result
+
+
 class VoiceMonitor:
     def __init__(self, address, model, asr_model, llama_endpoint, record_audio=False):
         self.started = time.monotonic()
@@ -53,6 +65,11 @@ class VoiceMonitor:
             self.active = self.active_phase = self.active_bytes = self.active_total_bytes = None
             if event.get("error"):
                 self.errors += 1
+        # systemd сохраняет строку по профилю и после перезапуска модели.
+        try:
+            print("voice_trace " + json.dumps(technical_trace(event), ensure_ascii=False, separators=(",", ":")), flush=True)
+        except OSError:
+            pass
 
     def capture(self, event, wav):
         if self.record_audio and event is not None:

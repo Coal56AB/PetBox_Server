@@ -18,6 +18,7 @@ from voice_gateway import (
     novelty_request, pcm_wav,
 )
 from voice_history import VoiceHistory
+from voice_monitor import VoiceMonitor, technical_trace
 from voice_reply import AudioTooLong
 from voice_cloud import TranscriptionFallback
 from Messages.message_server import Archive, Handler as MessagesHandler, TlsServer
@@ -236,6 +237,15 @@ class VoiceGatewayCheck(unittest.TestCase):
                         self.assertIn(role, prompt)
                         self.assertIn(example, prompt)
                         self.assertIn("в цитатах и речи о других людях", prompt)
+
+    def test_trace_id_is_retained_only_in_valid_form(self):
+        monitor = VoiceMonitor(("127.0.0.1", 8443), "test", "test", None)
+        valid = "0123456789abcdef" * 2 + "00000001"
+        event = monitor.begin("local", valid)
+        self.assertEqual(technical_trace(event)["trace_id"], valid)
+        for invalid in ("", None, valid.upper(), valid + "0", valid + "\n", "secret"):
+            self.assertNotIn("trace_id", monitor.begin("local", invalid))
+            self.assertNotIn("trace_id", technical_trace({"trace_id": invalid}))
 
     def test_length_finish_removes_only_unfinished_tail(self):
         examples = (

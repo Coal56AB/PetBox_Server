@@ -27,18 +27,18 @@ const errors = {
   bad_credentials:"Неверный логин или пароль.", account_exists:"Этот логин уже занят.", rate_limit:"Слишком много попыток. Попробуйте позже.",
   bad_code:"Проверьте код с дисплея.", pair_code:"Код истёк или уже использован. Получите новый код на колонке.",
   already_bound:"К вашему аккаунту уже привязана колонка.", device_owned:"Эта колонка привязана к другому аккаунту.",
-  pending:"Предыдущее изменение ещё ожидает применения.", no_snapshot:"Колонка ещё не передала настройки.",
+  pending:"Подождите, пока колонка сохранит предыдущую настройку.", no_snapshot:"Колонка ещё не передала настройки.",
   unsupported_setting:"Эта настройка пока недоступна на колонке.", bad_setting:"Проверьте значение настройки.",
-  clock_automatic:"Сначала выключите автоматическую синхронизацию времени.",
+  clock_automatic:"Сначала выключите автоматическое время.",
   session_required:"Войдите снова.", unavailable:"Не удалось связаться с сервером.", forbidden:"Недостаточно прав.",
   bad_firmware:"Выберите подписанный файл приложения PetBox (.bin).",
   firmware_variant:"Прошивка предназначена для другого варианта PetBox.",
   firmware_pending:"Колонка ещё обновляется. Дождитесь результата.",
   body_size:"Файл превышает допустимый размер.",
-  pair_inactive:"Нет активной связи с другой колонкой.",invalid_text:"Введите сообщение.",message_too_long:"Сообщение слишком длинное.",
+  pair_inactive:"Другая колонка ещё не подключена.",invalid_text:"Введите сообщение.",message_too_long:"Сообщение слишком длинное.",
   not_configured:"Служба ещё не настроена.",chat_unavailable:"Чат временно недоступен.",messages_unavailable:"Отправка сообщений недоступна.",
   no_speech:"Не удалось расслышать. Попробуйте ещё раз.",
-  microphone_insecure:"Микрофон доступен по HTTPS. Откройте защищённую ссылку в Chrome или Safari.",
+  microphone_insecure:"Для микрофона откройте сайт по защищённой ссылке в Chrome или Safari.",
   microphone_unsupported:"Этот браузер не поддерживает голосовой разговор. Откройте ссылку в Chrome или Safari.",
   microphone_audio_unavailable:"Не удалось запустить звук. Обновите страницу или откройте ссылку в Chrome или Safari.",
   microphone_permission_timeout:"Браузер не включил микрофон. Проверьте настройки сайта рядом с адресом → Микрофон → Разрешить.",
@@ -265,7 +265,7 @@ async function render() {
     if(d.pending&&!state.settingWatches.has(d.device_id))watchSetting(d.device_id,devicePath("settings"),d.pending.id);
     return;
   }
-  content.replaceChildren(empty("Загрузка…","Получаем состояние службы."));
+  content.replaceChildren(empty("Загрузка…","Загружаем данные."));
   try {
     const data=await api(devicePath(state.tab)); if(revision!==state.revision) return;
     if(state.tab==="voice") content.replaceChildren(...renderVoice(data));
@@ -367,7 +367,7 @@ async function refreshFirmware() {
 }
 function renderOverview(d) {
   const grid=el("div","overview"),hero=card();hero.classList.add("hero");
-  const title=el("div");title.append(el("h2","",d.online?"Колонка на связи":"Нет свежего снимка"),el("p","muted","Последнее обновление: "+dt(d.updated_at)));
+  const title=el("div");title.append(el("h2","",d.online?"Колонка на связи":"Колонка не на связи"),el("p","muted","Последнее обновление: "+dt(d.updated_at)));
   const face=el("div","hero-display");face.setAttribute("aria-hidden","true");
   if(d.values?.face_palette&&d.values?.pet_shape)face.append(facePreview(d.values.pet_shape,d.values.face_palette));
   else face.append(el("span","pet-icon"));
@@ -377,7 +377,7 @@ function renderOverview(d) {
   else m.append(el("p","muted","Колонка ещё не передала настройки."));
   c.append(m,button("Открыть настройки","secondary",()=>{state.tab="settings";render();}));grid.append(c);
   const connection=card("Удалённый доступ");
-  connection.append(row("Изменения",d.pending?"Ожидают применения":"Нет ожидающих"));
+  connection.append(row("Изменения",d.pending?"Ещё не сохранены":"Нет новых изменений"));
   if(state.session.role==="admin") { connection.append(row("Владелец",d.owner||"Не привязан"),row("ID устройства",d.device_id)); if(d.owner) connection.append(button("Отвязать аккаунт","secondary",()=>confirmUnbind(d))); }
   grid.append(connection);
 
@@ -549,7 +549,7 @@ function renderPartnerMessages(data,d,path) {
     paired=connected;available=reachable;form.hidden=!paired;log.hidden=!paired;older.hidden=!paired||cursor===null;
     emptyMessage.hidden=!paired||bubbles.size>0;
     connection.hidden=paired;
-    connection.textContent=reachable?"Партнёр ещё не подключён.":"Переписка пока недоступна.";
+    connection.textContent=reachable?"Другая колонка ещё не подключена.":"Переписка пока недоступна.";
   }
   function audioPlayer(item) {
     const player=el("div","partner-audio-player"),audio=el("audio"),progress=el("progress","partner-audio-progress"),time=el("small","partner-audio-time");
@@ -777,7 +777,7 @@ function renderSettings(d) {
   d=expectedSettings(d);
   const list=el("div","content");
   const status=el("div","settings-status");status.setAttribute("role","status");status.setAttribute("aria-live","polite");list.append(status);updateSettingsStatus(status,d);
-  if(!d.values) { list.append(empty("Настройки пока недоступны","Включите удалённый доступ на колонке и дождитесь первого снимка."));return list;}
+  if(!d.values) { list.append(empty("Настройки пока недоступны","Подождите, пока колонка подключится к интернету и передаст настройки."));return list;}
   if(d.values.clock) list.append(renderClock(d));
   const alarmKeys=Array.from({length:20},(_,i)=>"alarm_"+(i+1)).filter(key=>Object.hasOwn(d.values,key));
   if(alarmKeys.length) list.append(renderAlarms(d,alarmKeys));
@@ -895,7 +895,7 @@ function renderAlarmEditor(d,key,alarm,modern,saved,close) {
 function renderClock(d) {
   const c=card("Дата и время"),clock=d.values.clock,time=d.values.clock_time;
   const current=el("div","clock-current");current.append(el("strong"),el("small"));updateClock(current,time);
-  const automatic=row("Автоматическая синхронизация",toggleSetting("Автоматическое время",clock.auto,b=>changeSetting("clock",{...clock,auto:clock.auto?0:1},b),!!d.pending));
+  const automatic=row("Автоматическое время",toggleSetting("Автоматическое время",clock.auto,b=>changeSetting("clock",{...clock,auto:clock.auto?0:1},b),!!d.pending));
   c.append(current,automatic);
   if(clock.auto) {
     const zone=el("select");zone.setAttribute("aria-label","Часовой пояс");
@@ -1353,7 +1353,7 @@ function renderDiagnostics(data,d) {
     const r=row(item.name,status(item.available?"Доступно":"Недоступно",item.available,!item.available));
     r.querySelector(".row-label").append(el("small","",item.detail));c.append(r);
   }
-  c.append(row("Последний снимок",dt(d.updated_at)),row("Изменения настроек",d.pending?"Ожидают подтверждения":d.last_result?.saved===false?"Ошибка сохранения":"Нет ожидающих"));
+  c.append(row("Последний снимок",dt(d.updated_at)),row("Изменения настроек",d.pending?"Ожидают подтверждения":d.last_result?.saved===false?"Ошибка сохранения":"Нет новых изменений"));
   return c;
 }
 function openPair() {

@@ -15,12 +15,18 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def valid_trace_id(value):
+    return isinstance(value, str) and re.fullmatch(r"[a-f0-9]{40}", value) is not None
+
+
 def technical_trace(event):
     # В постоянный журнал попадают только технические данные запроса.
     fields = ("id", "time", "dialogue_entry", "route", "voice_mode", "request_bytes", "response_bytes",
               "response_expected_bytes", "response_status", "output", "pcm_stream", "streamed_reply",
               "interrupted", "interrupted_phase", "reply_ready_ms", "timings")
     result = {key: event[key] for key in fields if key in event}
+    if valid_trace_id(event.get("trace_id")):
+        result["trace_id"] = event["trace_id"]
     if "error" in event:
         error = str(event["error"])
         result["error"] = error if re.fullmatch(r"[a-z0-9_]{1,80}", error) else "other"
@@ -44,13 +50,16 @@ class VoiceMonitor:
         self.active_phase = self.active_bytes = self.active_total_bytes = None
         self.last_peer = self.last_seen = None
 
-    def begin(self, peer):
+    def begin(self, peer, trace_id=None):
         with self.lock:
             self.requests += 1
             self.last_peer, self.last_seen = peer, timestamp()
             self.active = self.requests
             self.active_phase = self.active_bytes = self.active_total_bytes = None
-            return {"id": self.requests, "time": self.last_seen, "timings": {}}
+            event = {"id": self.requests, "time": self.last_seen, "timings": {}}
+            if valid_trace_id(trace_id):
+                event["trace_id"] = trace_id
+            return event
 
     def progress(self, event, phase, transferred=None, total=None):
         with self.lock:

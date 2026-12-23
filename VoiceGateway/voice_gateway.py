@@ -2984,7 +2984,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
         monitor = getattr(self.server, "monitor", None)
         if monitor is not None:
             started = time.monotonic()
-            self.trace = monitor.begin(self.client_address[0])
+            self.trace = monitor.begin(self.client_address[0], single_header(self.headers, "X-PetBox-Trace-ID"))
         try:
             try:
                 self.speech()

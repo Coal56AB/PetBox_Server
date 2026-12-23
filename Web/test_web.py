@@ -114,6 +114,24 @@ class WebTest(unittest.TestCase):
     def register(self, browser, login):
         self.assertEqual(browser.call("/register", {"login":login,"password":OWNER_PASSWORD})[0], 200)
 
+    def test_public_favicon(self):
+        connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+        try:
+            for path in ("/", "/settings"):
+                connection.request("GET", path)
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertIn(b'<link rel="icon" type="image/svg+xml" href="/web/favicon.svg">', response.read())
+            connection.request("GET", "/web/favicon.svg")
+            response = connection.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.getheader("Content-Type"), "image/svg+xml; charset=utf-8")
+            self.assertEqual(response.getheader("X-Content-Type-Options"), "nosniff")
+            self.assertIn("img-src 'self'", response.getheader("Content-Security-Policy"))
+            self.assertEqual(response.read(), Path(__file__).with_name("favicon.svg").read_bytes())
+        finally:
+            connection.close()
+
     def test_owner_binding_and_access(self):
         self.assertEqual(self.owner.call("/devices")[0], 401)
         self.register(self.owner, "owner1")

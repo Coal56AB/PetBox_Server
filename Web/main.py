@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parent
 SESSION_COOKIE_NAME = "__Host-petbox-web"
 API = "/web/api"
 ASSETS = {"/": ("index.html", "text/html"), "/settings": ("index.html", "text/html"),
+          "/web/favicon.svg": ("favicon.svg", "image/svg+xml"),
           "/web/app.js": ("app.js", "text/javascript"), "/web/style.css": ("style.css", "text/css"),
           "/web/voice.js": ("voice.js", "text/javascript"), "/web/voice-capture.js": ("voice-capture.js", "text/javascript")}
 MAX_BODY = 8192

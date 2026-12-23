@@ -34,6 +34,8 @@ const errors = {
   bad_firmware:"Выберите подписанный файл приложения PetBox (.bin).",
   firmware_variant:"Прошивка предназначена для другого варианта PetBox.",
   firmware_pending:"Колонка ещё обновляется. Дождитесь результата.",
+  firmware_cancel_unavailable:"Обновление уже началось или сменилось.",
+  bad_firmware_job:"Задание изменилось. Обновите страницу.",
   body_size:"Файл превышает допустимый размер.",
   pair_inactive:"Другая колонка ещё не подключена.",invalid_text:"Введите сообщение.",message_too_long:"Сообщение слишком длинное.",
   not_configured:"Служба ещё не настроена.",chat_unavailable:"Чат временно недоступен.",messages_unavailable:"Отправка сообщений недоступна.",
@@ -280,20 +282,49 @@ async function render() {
 }
 const firmwareStates={
   waiting:"Ожидает простоя колонки", downloading:"Загрузка прошивки", restarting:"Перезапуск и проверка",
-  installed:"Обновление установлено", failed:"Не удалось обновить", rollback:"Восстановлена предыдущая прошивка"
+  installed:"Обновление установлено", failed:"Не удалось обновить", rollback:"Восстановлена предыдущая прошивка",
+  canceled:"Обновление отменено"
 };
 const firmwareFailures={
   offline:"Нет подключения к Wi-Fi", clock:"Не установлено время", timeout:"Истекло время загрузки",
   download:"Ошибка скачивания", variant:"Другой вариант PetBox", image:"Ошибка проверки образа",
   storage:"Ошибка записи", rollback:"Ошибка запуска", version_mismatch:"Колонка сообщила другую версию"
 };
-function updateFirmwareView(data,info,form) {
+async function cancelFirmware(job,info,form,notice,control) {
+  if(form.dataset.canceling==="1")return;
+  const device=form.dataset.device;
+  ++state.firmwareRevision;form.dataset.canceling="1";control.disabled=true;
+  control.textContent="Отменяю…";showNotice(notice,"");
+  const path="/devices/"+encodeURIComponent(device)+"/firmware-cancel";
+  try {
+    const result=await api(path,{id:job.id});
+    if(info.isConnected&&state.selected===device)updateFirmwareView(result,info,form,notice);
+  } catch(error) {
+    if(info.isConnected&&state.selected===device) {
+      showNotice(notice,displayError(error),true);
+      try {
+        const fresh=await api("/devices/"+encodeURIComponent(device)+"/firmware");
+        if(info.isConnected&&state.selected===device)updateFirmwareView(fresh,info,form,notice);
+      } catch {}
+    }
+  } finally {
+    form.dataset.canceling="0";
+    if(control.isConnected) {control.disabled=false;control.textContent="Отменить обновление";}
+  }
+}
+function updateFirmwareView(data,info,form,cancelNotice) {
   const {current,job}=data, active=job&&["waiting","downloading","restarting"].includes(job.status);
   info.replaceChildren();
   if(job) {
     const indicator=status(firmwareStates[job.status]||"Неизвестно",
       job.status==="installed",["failed","rollback"].includes(job.status));
-    indicator.classList.add("firmware-status");info.append(indicator);
+    indicator.classList.add("firmware-status");
+    const statusRow=el("div","firmware-status-row");statusRow.append(indicator);
+    if(job.status==="waiting") {
+      const cancel=button("Отменить обновление","secondary",()=>cancelFirmware(job,info,form,cancelNotice,cancel));
+      statusRow.append(cancel);
+    }
+    info.append(statusRow);
     if(job.status==="downloading") {
       const progress=el("progress","firmware-progress");
       progress.value=job.progress;progress.max=100;progress.setAttribute("aria-label","Загрузка прошивки");
@@ -304,7 +335,8 @@ function updateFirmwareView(data,info,form) {
   }
   info.append(row("Текущая версия",current?.version||"Колонка ещё не сообщила версию"));
   if(current) info.append(row("Вариант",current.variant==="petbox_gift"?"Подарочная":"Обычная"));
-  if(job) info.append(row("Загруженная версия",job.version),row("Отправлено",dt(job.requested_at)));
+  if(job) info.append(row("Загруженная версия",job.version),
+    row("Вариант загруженного файла",job.variant==="petbox_gift"?"Подарочная":"Обычная"),row("Отправлено",dt(job.requested_at)));
   else info.append(row("Обновление","Нет загруженной прошивки"));
   if(current) info.append(row("Последний отчёт",dt(current.reported_at)));
   form.dataset.pending=active?"1":"0";
@@ -320,9 +352,11 @@ function updateFirmwareView(data,info,form) {
 }
 function renderFirmware(data,d) {
   const overview=card("Состояние прошивки"),info=el("div");
-  info.id="firmware-info";overview.append(info);
+  info.id="firmware-info";
+  const cancelNotice=el("p","notice");cancelNotice.id="firmware-cancel-notice";cancelNotice.hidden=true;
+  cancelNotice.setAttribute("role","status");overview.append(info,cancelNotice);
   const upload=card("Новая прошивка"),form=el("form","firmware-form");
-  form.id="firmware-form";
+  form.id="firmware-form";form.dataset.device=d.device_id;
   const description=el("p","muted","Колонка установит прошивку автоматически, когда освободится.");
   const label=el("div","firmware-picker"),input=el("input");
   input.type="file";input.name="image";input.accept=".bin";input.hidden=true;
@@ -347,7 +381,7 @@ function renderFirmware(data,d) {
     try {
       const result=await api("/devices/"+encodeURIComponent(d.device_id)+"/firmware",file);
       form.reset();filename.textContent="Файл не выбран";showNotice(notice,"");
-      updateFirmwareView(result,info,form);
+      showNotice(cancelNotice,"");updateFirmwareView(result,info,form,cancelNotice);
     } catch(error) {showNotice(notice,displayError(error),true);}
     finally {
       form.dataset.uploading="0";input.disabled=form.dataset.pending==="1";
@@ -355,15 +389,15 @@ function renderFirmware(data,d) {
       choose.disabled=input.disabled;
     }
   });
-  updateFirmwareView(data,info,form);
+  updateFirmwareView(data,info,form,cancelNotice);
   return [overview,upload];
 }
 async function refreshFirmware() {
-  const info=$("firmware-info"),form=$("firmware-form"),revision=++state.firmwareRevision;
-  if(!info||!form||form.dataset.uploading==="1")return;
+  const info=$("firmware-info"),form=$("firmware-form"),notice=$("firmware-cancel-notice"),revision=++state.firmwareRevision;
+  if(!info||!form||!notice||form.dataset.uploading==="1"||form.dataset.canceling==="1")return;
   const data=await api(devicePath("firmware"));
-  if(revision===state.firmwareRevision&&state.tab==="firmware"&&info.isConnected&&form.dataset.uploading!=="1")
-    updateFirmwareView(data,info,form);
+  if(revision===state.firmwareRevision&&state.tab==="firmware"&&info.isConnected&&form.dataset.uploading!=="1"&&form.dataset.canceling!=="1")
+    updateFirmwareView(data,info,form,notice);
 }
 function renderOverview(d) {
   const grid=el("div","overview"),hero=card();hero.classList.add("hero");

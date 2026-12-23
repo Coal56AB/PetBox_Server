@@ -191,7 +191,8 @@ small, .muted { color: var(--muted); }
 .empty { padding: 45px 27px; text-align: center; color: var(--muted); }
 .empty h2 { color: var(--text); }
 .empty p { max-width: 410px; margin: 9px auto 20px; }
-.firmware-status { display: flex; color: var(--text); font-size: 17px; margin-bottom: 15px; }
+.firmware-status-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 15px; }
+.firmware-status { display: flex; color: var(--text); font-size: 17px; }
 .firmware-meter { display: flex; gap: 12px; align-items: center; margin: 15px 0 22px; }
 .firmware-progress { accent-color: var(--accent); height: 12px; width: 100%; }
 .firmware-meter strong { font-size: 21px; font-variant-numeric: tabular-nums; min-width: 52px; text-align: right; }

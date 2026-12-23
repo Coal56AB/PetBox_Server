@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from main import Handler, Limits, BoundedHttpServer
 from remote_settings import Handler as DeviceHandler, Accounts, SettingsStore
-from remote_firmware import SECTOR, SIGNATURE_BLOCK
+from remote_firmware import FirmwareError, SECTOR, SIGNATURE_BLOCK
 from services import Services
 from store import PortalStore
 from voice_profiles import apply_preset
@@ -248,6 +248,99 @@ class WebTest(unittest.TestCase):
             thread.join()
             del os.environ["WEB_TEST_FIRST"]
             del os.environ["WEB_TEST_SECOND"]
+
+    def test_remote_firmware_cancel(self):
+        route = "/devices/luna/firmware"
+        cancel = "/devices/luna/firmware-cancel"
+        image = firmware_fixture()
+        self.assertEqual(self.admin.call(cancel, {"id": 1})[0], 401)
+        self.register(self.owner, "owner")
+        self.owner.call("/pair", {"code": "ABCD-EFGH-JKMN"})
+        self.admin.call("/login", {"login": "admin", "password": ADMIN_PASSWORD})
+        status, state = self.admin.call(route, image)
+        self.assertEqual(status, 202)
+        self.assertIsNone(state["current"])
+        job = state["job"]
+        id = job["id"]
+        capability = self.store.firmware.next("luna", ORIGIN)["url"].rsplit("/", 1)[1]
+        self.store.firmware.queue("musya", image)
+        other = self.store.firmware.view("musya")
+
+        self.assertEqual(self.owner.call(cancel, {"id": id})[0], 403)
+        self.assertEqual(self.admin.call(cancel, {"id": id}, csrf=False)[0], 403)
+        self.assertEqual(self.admin.call(cancel, {"id": id}, origin="https://evil.test")[0], 403)
+        self.assertEqual(self.admin.call(cancel)[0], 405)
+        self.assertEqual(self.admin.call(cancel, {"id": True}), (400, {"error": "bad_firmware_job"}))
+        conflict = (409, {"error": "firmware_cancel_unavailable"})
+        self.assertEqual(self.admin.call(cancel, {"id": id + 1}), conflict)
+        self.assertEqual(self.admin.call("/devices/musya/firmware-cancel", {"id": id}), conflict)
+
+        status, canceled = self.admin.call(cancel, {"id": id})
+        self.assertEqual(status, 200)
+        self.assertEqual(canceled["job"], dict(job, status="canceled"))
+        self.assertEqual(self.admin.call(route), (200, canceled))
+        self.assertEqual(self.store.firmware.view("musya"), other)
+        self.assertEqual(self.store.firmware.next("luna", ORIGIN), {"id": 0})
+        with self.store.database() as db:
+            self.assertIsNone(db.execute("SELECT image FROM firmware_jobs WHERE id=?", (id,)).fetchone()["image"])
+        with self.assertRaises(FirmwareError) as error:
+            self.store.firmware.image(capability)
+        self.assertEqual(error.exception.status, 404)
+        self.assertEqual(self.admin.call(cancel, {"id": id}), conflict)
+
+        report = {"id": id, "status": "downloading", "progress": 10, "version": "old",
+                  "failure": "", "variant": "petbox"}
+        self.store.firmware.report("luna", **report)
+        self.store.firmware.report("luna", **dict(report, status="installed", progress=100))
+        self.assertEqual(self.admin.call(route), (200, canceled))
+        with self.assertRaises(FirmwareError) as error:
+            self.store.firmware.report("luna", **dict(report, status="canceled"))
+        self.assertEqual(error.exception.status, 400)
+
+        status, replacement = self.admin.call(route, image)
+        self.assertEqual(status, 202)
+        replacement_id = replacement["job"]["id"]
+        self.assertNotEqual(replacement_id, id)
+        self.store.firmware.report("luna", **report)
+        self.assertEqual(self.admin.call(route), (200, replacement))
+        capability = self.store.firmware.next("luna", ORIGIN)["url"].rsplit("/", 1)[1]
+        self.assertEqual(self.store.firmware.image(capability), image)
+        claimed = self.admin.call(route)[1]
+        self.assertEqual(claimed["job"]["status"], "downloading")
+        self.assertEqual(claimed["job"]["progress"], 0)
+        self.assertEqual(self.admin.call(cancel, {"id": replacement_id}), conflict)
+        self.store.firmware.report("luna", **dict(report, id=replacement_id, status="waiting", progress=0))
+        self.assertEqual(self.admin.call(route), (200, claimed))
+        self.store.firmware.report("luna", **dict(report, id=replacement_id))
+        self.assertEqual(self.admin.call(route)[1]["job"]["progress"], 10)
+        self.assertEqual(self.store.firmware.view("musya"), other)
+
+    def test_installed_ota_report_after_usb_update(self):
+        firmware = self.store.firmware
+        image = firmware_fixture()
+        firmware.queue("luna", image)
+        job = firmware.view("luna")["job"]
+        report = {"id": job["id"], "status": "installed", "progress": 100,
+                  "version": job["version"], "failure": "", "variant": "petbox"}
+        firmware.report("luna", **report)
+        installed = firmware.view("luna")
+        self.assertEqual(installed["job"]["status"], "installed")
+        self.assertEqual(installed["job"]["progress"], 100)
+
+        usb_version = "0.1.2 (Dec 23 2026 22:24:17, d1610dd5)"
+        firmware.report("luna", **dict(report, version=usb_version))
+        after_usb = firmware.view("luna")
+        self.assertEqual(after_usb["current"]["version"], usb_version)
+        self.assertEqual(after_usb["job"], installed["job"])
+        firmware.report("luna", **dict(report, progress=50))
+        self.assertEqual(firmware.view("luna"), after_usb)
+
+        firmware.queue("luna", firmware_fixture(version=b"0.1.3"))
+        queued = firmware.view("luna")
+        self.assertEqual(queued["job"]["status"], "waiting")
+        self.assertNotEqual(queued["job"]["id"], installed["job"]["id"])
+        firmware.report("luna", **report)
+        self.assertEqual(firmware.view("luna"), queued)
 
     def test_remote_firmware_lifecycle(self):
         device_server = BoundedHttpServer(("127.0.0.1", 0), DeviceHandler)

@@ -209,7 +209,7 @@ class Handler(BaseHTTPRequestHandler):
             devices = self.server.devices if admin else [session["device"]] if session["device"] in self.server.devices else []
             bindings = store.bindings() if admin else None
             return self.send_data(200, [self.device_view(device, bindings) for device in devices])
-        match = re.fullmatch(r"/devices/([A-Za-z0-9_-]{1,36})/(settings|weather-search|interaction|chat|chat-voice|chat-cancel|message|messages|message-audio/([A-Za-z0-9_-]{1,36})|voice|music|music-disconnect|diagnostics|firmware|unbind|voice-preset|audio/([1-9][0-9]{0,15}))", route)
+        match = re.fullmatch(r"/devices/([A-Za-z0-9_-]{1,36})/(settings|weather-search|interaction|chat|chat-voice|chat-cancel|message|messages|message-audio/([A-Za-z0-9_-]{1,36})|voice|music|music-disconnect|diagnostics|firmware|firmware-cancel|unbind|voice-preset|audio/([1-9][0-9]{0,15}))", route)
         if not match:
             fail(404, "not_found")
         device, action, partner_audio, event = match.groups()
@@ -266,6 +266,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.throttle("firmware", 6, 60)
                 store.firmware.queue(device, self.firmware_body())
             return self.send_data(202 if post else 200, store.firmware.view(device))
+        if action == "firmware-cancel" and post:
+            store.firmware.cancel(device, self.body({"id"})["id"])
+            return self.send_data(200, store.firmware.view(device))
         if action == "unbind" and post:
             self.body(set())
             store.unbind(device)

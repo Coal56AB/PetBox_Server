@@ -224,6 +224,19 @@ class VoiceGatewayCheck(unittest.TestCase):
             model_answer(None, "style", "Ответь кратко", temperament=2)
             self.assertEqual(prompts[-1]["max_tokens"], 96)
 
+    def test_model_persona_preserved_in_reply_and_confirmation(self):
+        response = json.dumps({"choices": [{"message": {"content": "Понял."}}]}).encode()
+        with patch("voice_gateway.local_completion", return_value=response) as complete:
+            for gender, role, example in (("male", "питомец-мальчик", "я рад»"),
+                                          ("female", "питомец-девочка", "я рада»")):
+                for confirmation in (False, True):
+                    with self.subTest(gender=gender, confirmation=confirmation):
+                        model_answer(None, "style", "Привет", gender=gender, action_confirmation=confirmation)
+                        prompt = complete.call_args.args[1]["messages"][0]["content"]
+                        self.assertIn(role, prompt)
+                        self.assertIn(example, prompt)
+                        self.assertIn("в цитатах и речи о других людях", prompt)
+
     def test_length_finish_removes_only_unfinished_tail(self):
         examples = (
             ("Готовая мысль. Незавершённое продолжение и", "length", "Готовая мысль."),

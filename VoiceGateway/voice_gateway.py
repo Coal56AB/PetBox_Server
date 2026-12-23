@@ -1161,6 +1161,14 @@ def prompt_history(history):
     return history[first:]
 
 
+def gender_instruction(gender):
+    if gender == "male":
+        role = "Ты питомец-мальчик. О себе говори только в мужском роде: «я рад», «я готов», «я понял», «рад тебя видеть»."
+    else:
+        role = "Ты питомец-девочка. О себе говори только в женском роде: «я рада», «я готова», «я поняла», «рада тебя видеть»."
+    return role + " Род относится к словам о себе; в цитатах и речи о других людях сохраняй их грамматический род."
+
+
 def model_answer(endpoint, model, text, history=(), trace=None, facts=None, catalog=None, *, cloud=None, llm=None,
                     name="esp", gender="female", plan=False, background=False, music_spelling=None, read_library=False,
                     music_planner=False, deadline=None, stream=None, action_confirmation=False, temperament=1,
@@ -1169,12 +1177,12 @@ def model_answer(endpoint, model, text, history=(), trace=None, facts=None, cata
         raise ValueError("Недопустимый характер питомца")
     plan = plan or catalog is not None
     novelty = not plan and music_spelling is None and not action_confirmation and novelty_request(text, history)
-    self_gender = "мужском" if gender == "male" else "женском"
+    persona = gender_instruction(gender)
     instructions = (
         "Ты дружелюбный голосовой питомец PetBox. Говори по-русски живо и просто. "
         "Пользователь произносит реплики вслух через микрофон. Отвечай как в устном разговоре. "
         "Если ссылаешься на его слова, говори «ты сказал» или «ты сказала». "
-        f"О себе говори от первого лица, в {self_gender} роде. Назови себя только если спросили твоё имя. "
+        f"{persona} Назови себя только если спросили твоё имя. "
         "На бытовую реплику отвечай прямо. Если разговор уже идёт, продолжай его с учётом предыдущих реплик. "
         "Не повторяй свои недавние формулировки и не предлагай помощь в конце каждого ответа. "
         "На непонятный запрос задай короткое уточнение. "
@@ -1287,7 +1295,7 @@ def model_answer(endpoint, model, text, history=(), trace=None, facts=None, cata
     messages.append({"role": "user", "content": text})
     if action_confirmation:
         messages = [
-            {"role": "system", "content": "Ты голосовой питомец PetBox. Действие уже проверено, скоро будет выполнено. "
+            {"role": "system", "content": f"Ты голосовой питомец PetBox. {persona} Действие уже проверено, скоро будет выполнено. "
              "Скажи по-русски одну короткую естественную фразу от первого лица (до 10 слов). "
              "Подтверждай только переданное действие, без новых действий и без утверждения об успешном выполнении. "
              "Громкость VOLUME SET задана в процентах, называй уровень из десяти (50 означает пять, 100 — десять). "
@@ -2454,7 +2462,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
         if hosted_search:
             self.trace_update(route="research")
             try:
-                answer, sources = self.timed("research", cloud.search, transcript, history)
+                answer, sources = self.timed("research", cloud.search, transcript, history, persona=gender_instruction(gender))
                 self.trace_update(research_sources=sources)
             except RequestError as error:
                 self.trace_update(error=str(error))
@@ -2840,7 +2848,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
                     answer, facts, query, hosted_search = self.prepare_information(question, self.headers)
                     if hosted_search:
                         try:
-                            answer, _ = self.server.cloud.search(question, history)
+                            answer, _ = self.server.cloud.search(question, history, persona=gender_instruction(gender))
                         except RequestError:
                             answer = "Поиск сейчас недоступен. Попробуй чуть позже."
                     elif answer is None:
@@ -2906,7 +2914,7 @@ class SpeechHandler(BaseHTTPRequestHandler):
         name = " ".join(transcript.strip().strip(".,!?;:—–").split())
         if not re.fullmatch(r"[А-Яа-яЁё]+(?: [А-Яа-яЁё]+)*", name) or len(name) > 12:
             fail(422, "invalid_name")
-        self.send_payload(200, ("NAME " + name).encode("utf-8"), "text/plain; charset=utf-8")
+        self.send_payload(200, ("NAME " + name[0].upper() + name[1:]).encode("utf-8"), "text/plain; charset=utf-8")
 
     def do_POST(self):
         self.voice_temperament = 1

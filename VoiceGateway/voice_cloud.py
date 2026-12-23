@@ -621,11 +621,11 @@ class CloudVoice(TranscriptionApi):
                          MAX_TEXT_BYTES, "model_cloud_failed",
                          **({"timeout": timeout} if timeout != TIMEOUT_SECONDS else {}))
 
-    def search(self, query, history=()):
+    def search(self, query, history=(), *, persona=""):
         prompt = [
             {"role": "developer", "content": "Ответь по-русски кратко, за 1–3 законченных предложения. "
              "Опирайся на найденные источники. Если данных недостаточно, скажи об этом или уточни тему. "
-             "Ответ будет озвучен. Не включай в текст URL, служебные метки и разметку."},
+             "Ответ будет озвучен. Не включай в текст URL, служебные метки и разметку. " + persona},
         ]
         for question, answer in history[-2:]:
             prompt.extend(({"role": "user", "content": question}, {"role": "assistant", "content": answer}))

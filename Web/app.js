@@ -19,7 +19,8 @@ for (const button of themeButtons) button.addEventListener("click", () => {
   applyTheme(theme);
   try { localStorage.setItem(themeStorage, theme); } catch {}
 });
-const state = {session:null, devices:[], selected:null, tab:"overview", register:false, code:new URLSearchParams(location.hash.slice(1)).get("pair"), revision:0, firmwareRevision:0, alarmEditing:new Map(), settingWatches:new Map(), settingPanels:new Map(), settingFeedback:new Map(), settingDrafts:new Map(), interactionCleanup:null, partnerRefresh:null, partnerCancels:new Map()};
+const initialPair=new URLSearchParams(location.hash.slice(1));
+const state = {session:null, devices:[], selected:null, tab:"overview", register:initialPair.has("pair")&&initialPair.get("register")==="1", code:initialPair.get("pair"), revision:0, firmwareRevision:0, alarmEditing:new Map(), settingWatches:new Map(), settingPanels:new Map(), settingFeedback:new Map(), settingDrafts:new Map(), interactionCleanup:null, partnerRefresh:null, partnerCancels:new Map()};
 if (location.hash) history.replaceState(null,"",location.pathname);
 const errors = {
   bad_account:"Логин должен содержать 3–48 латинских букв, цифр, точек или дефисов. Пароль — от 8 символов.",
@@ -166,7 +167,7 @@ function showAuth() {
 function authMode(register) {
   state.register=register;
   $("auth-title").textContent=register?"Создать аккаунт":"Вход в PetBox";
-  $("auth-description").textContent=state.code?"Войдите, чтобы завершить привязку колонки.":"Управляйте своей колонкой с любого устройства.";
+  $("auth-description").textContent=state.code?(register?"Создайте аккаунт, чтобы привязать колонку.":"Войдите, чтобы завершить привязку колонки."):"Управляйте своей колонкой с любого устройства.";
   $("auth-submit").textContent=register?"Зарегистрироваться":"Войти";
   $("auth-switch").textContent=register?"Уже есть аккаунт? Войти":"Создать аккаунт";
   $("auth-form").password.autocomplete=["current-password","new-password"][Number(register)];
@@ -1359,11 +1360,11 @@ function openPair() {
   const dialog=$("pair-dialog");$("pair-form").code.value=state.code||"";showNotice($("pair-error"),"");if(!dialog.open)dialog.showModal();
 }
 window.addEventListener("hashchange",()=>{
-  const code=new URLSearchParams(location.hash.slice(1)).get("pair");
+  const params=new URLSearchParams(location.hash.slice(1)),code=params.get("pair");
   if(!code)return;
   state.code=code;history.replaceState(null,"",location.pathname);
   if(state.session?.role==="owner")openPair();
-  else if(!state.session)authMode(state.register);
+  else if(!state.session)authMode(params.get("register")==="1");
 });
 $("pair-open").addEventListener("click",openPair);
 $("pair-cancel").addEventListener("click",()=>$("pair-dialog").close());
@@ -1437,5 +1438,5 @@ setInterval(async()=>{
 },5000);
 (async()=>{
   try{state.session=await api("/session");await workspace();}
-  catch{showAuth();authMode(false);}
+  catch{showAuth();authMode(state.register);}
 })();
